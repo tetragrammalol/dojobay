@@ -3,7 +3,7 @@
 An onion-only directory of public Bitcoin **Dojo** nodes for
 [Samourai](https://web.archive.org/web/20240424023506/https://samouraiwallet.com/),
 [Ashigaru](https://ashigaru.rs/) and
-[Sentinel](https://github.com/wanderingking072/sentinel-android) wallets.
+[Sentinel](https://sentinel.watch/) wallets.
 The reference instance runs at:
 
 ```
