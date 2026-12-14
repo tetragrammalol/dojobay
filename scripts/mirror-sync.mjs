@@ -576,7 +576,9 @@ async function writeJSONAtomic(file, obj, mode = 0o600) {
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = file + "." + process.pid + ".tmp";
   const h = await open(tmp, "w", mode);
-  try { await h.writeFile(JSON.stringify(obj, null, 2) + "\n"); await h.sync(); } finally { await h.close(); }
+  // open() applies the caller's umask, so a run from a strict shell (umask 077)
+  // would leave the public status file unreadable by the web server. Set it explicitly.
+  try { await h.chmod(mode); await h.writeFile(JSON.stringify(obj, null, 2) + "\n"); await h.sync(); } finally { await h.close(); }
   await rename(tmp, file);
   // A directory fsync failure is an error, as in store.ts: the rename may not be durable.
   const d = await open(path.dirname(file), "r");
