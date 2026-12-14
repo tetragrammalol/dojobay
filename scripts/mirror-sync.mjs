@@ -42,7 +42,7 @@
 // --apply from the command line refuses while dojobay-server.service is up,
 // because store.ts holds the store in memory as a single writer. The backend
 // and the command line also share a lock file.
-import { readFile, writeFile, rename, mkdir, open, stat, unlink, utimes } from "node:fs/promises";
+import { readFile, writeFile, rename, mkdir, open, stat, lstat, unlink, utimes } from "node:fs/promises";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import net from "node:net";
@@ -424,72 +424,112 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- Tor path hardening -------------------------------------------------------
-/** K4: insecureTor is honoured only under NODE_ENV=test or MIRROR_TEST=1. */
-export const testMode = () => process.env.NODE_ENV === "test" || process.env.MIRROR_TEST === "1";
+/** K4: insecureTor is honoured only under NODE_ENV=test or MIRROR_TEST=1, and never under systemd (INVOCATION_ID set). */
+export const testMode = () => !process.env.INVOCATION_ID && (process.env.NODE_ENV === "test" || process.env.MIRROR_TEST === "1");
+const GATE_TIMEOUT_MS = 15000;
 
 /**
  * K3: the production gate needs either
- *   - a unix SocksPort (torSocksPath) plus a unix ControlSocket (torControl.socket) with cookie auth over that socket, or
- *   - a TCP control port with cookie auth done by SAFECOOKIE, where the server proves it knows the cookie (SERVERHASH).
- * A cookie or password is never sent to a TCP port. After authenticating, Tor must report bootstrap 100% and
- * its SOCKS listeners (GETINFO net/listeners/socks) must include the SOCKS endpoint the sync uses.
+ *   - a unix SocksPort (torSocksPath) plus a unix ControlSocket (torControl.socket), or
+ *   - a TCP control port.
+ * Both use SAFECOOKIE, where the server proves it knows the cookie (SERVERHASH); the raw cookie is never sent.
+ * After authenticating, Tor must report bootstrap 100% and its SOCKS listeners (GETINFO net/listeners/socks)
+ * must include the SOCKS endpoint the sync uses. Every wait is bounded by GATE_TIMEOUT_MS.
  */
 export function torPathConfigured(cfg) {
-  if (cfg.insecureTor) return testMode() ? null : "insecureTor is set but this is not a test run (NODE_ENV=test); refusing to sync";
+  if (cfg.insecureTor) return testMode() ? null : "insecureTor is set but this is not a test run (NODE_ENV=test, and not under systemd); refusing to sync";
   const tc = cfg.torControl;
   if (cfg.torSocksPath && tc && typeof tc.socket === "string" && tc.socket.startsWith("/") && tc.cookieFile) return null;
   if (tc && !tc.socket && tc.cookieFile) return null;
   return "no trusted Tor path configured: set torSocksPath (a unix SocksPort) together with torControl.socket (a unix ControlSocket) and cookieFile, or torControl with a TCP port and cookieFile (SAFECOOKIE); see CATCHUP.md";
 }
 
-function controlExchange(conn, send) {
+/** Q2: a unix socket is trusted only if it is a socket owned by the cookie file's owner, in a directory that group and others cannot write. */
+async function unixSocketProblem(p, cookieUid, what) {
+  let st, dir;
+  try { st = await lstat(p); } catch (e) { return what + " " + p + " cannot be checked (" + (e.code || e.message) + ")"; }
+  if (!st.isSocket()) return what + " " + p + " is not a socket";
+  if (st.uid !== cookieUid) return what + " " + p + " is not owned by the owner of the control cookie";
+  try { dir = await stat(path.dirname(p)); } catch (e) { return what + " directory cannot be checked (" + (e.code || e.message) + ")"; }
+  if (dir.mode & 0o022) return what + " directory " + path.dirname(p) + " is writable by group or others";
+  return null;
+}
+
+function controlExchange(conn, send, deadline) {
   // Collect one complete reply (lines until one starting with "250 " or an error code).
+  // Rejects on timeout, close, end or error, so a silent endpoint cannot hang the run.
   return new Promise((resolve, reject) => {
     let buf = "";
+    const left = Math.max(1, deadline - Date.now());
+    const cleanup = () => { clearTimeout(t); conn.off("data", onData); conn.off("error", onErr); conn.off("close", onClose); conn.off("end", onClose); };
+    const fail = (why) => { cleanup(); reject(new Error(why)); };
+    const onErr = (e) => fail("Tor control connection error (" + (e.code || e.message) + ")");
+    const onClose = () => fail("Tor control connection closed before a complete reply");
+    const t = setTimeout(() => fail("Tor control endpoint did not answer in time"), left);
     const onData = (d) => {
       buf += d.toString("utf8");
       const lines = buf.split("\r\n");
       if (lines.length < 2) return;
       const complete = lines.slice(0, -1);
-      if (complete.some((l) => /^\d{3} /.test(l))) { conn.off("data", onData); resolve(buf); }
+      if (complete.some((l) => /^\d{3} /.test(l))) { cleanup(); resolve(buf); }
     };
     conn.on("data", onData);
-    conn.once("error", reject);
+    conn.once("error", onErr);
+    conn.once("close", onClose);
+    conn.once("end", onClose);
     if (send) conn.write(send);
   });
 }
 
-export async function checkTorPath(cfg, { torCfg = probeCfg() } = {}) {
+function connectBounded(conn, deadline) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => { clearTimeout(t); conn.off("connect", onOk); conn.off("error", onErr); conn.off("close", onClose); };
+    const onOk = () => { cleanup(); resolve(); };
+    const onErr = (e) => { cleanup(); reject(new Error("Tor control connection failed (" + (e.code || e.message) + ")")); };
+    const onClose = () => { cleanup(); reject(new Error("Tor control connection closed before connecting")); };
+    const t = setTimeout(() => { cleanup(); reject(new Error("Tor control endpoint did not accept the connection in time")); }, Math.max(1, deadline - Date.now()));
+    conn.once("connect", onOk);
+    conn.once("error", onErr);
+    conn.once("close", onClose);
+  });
+}
+
+export async function checkTorPath(cfg, { torCfg = probeCfg(), timeoutMs = GATE_TIMEOUT_MS } = {}) {
   const missing = torPathConfigured(cfg);
   if (missing) return missing;
   if (cfg.insecureTor) return null;
   const tc = cfg.torControl;
   const unix = typeof tc.socket === "string" && tc.socket.startsWith("/");
-  let cookie;
-  try { cookie = await readFile(tc.cookieFile); } catch (e) { return "Tor control cookie unreadable (" + (e.code || e.message) + ")"; }
+  let cookie, cookieUid;
+  try { cookie = await readFile(tc.cookieFile); cookieUid = (await stat(tc.cookieFile)).uid; }
+  catch (e) { return "Tor control cookie unreadable (" + (e.code || e.message) + ")"; }
   if (cookie.length !== 32) return "Tor control cookie has the wrong length";
-  const conn = unix ? net.connect(tc.socket) : net.connect(+tc.port || 9051, tc.host || "127.0.0.1");
-  const timer = setTimeout(() => conn.destroy(), 15000);
-  try {
-    await new Promise((resolve, reject) => { conn.once("connect", resolve); conn.once("error", reject); });
-    if (unix) {
-      const r = await controlExchange(conn, "AUTHENTICATE " + cookie.toString("hex") + "\r\n");
-      if (!/^250[ -]/m.test(r)) return "Tor control socket refused authentication";
-    } else {
-      const clientNonce = randomBytes(32);
-      const r = await controlExchange(conn, "AUTHCHALLENGE SAFECOOKIE " + clientNonce.toString("hex") + "\r\n");
-      const m = /SERVERHASH=([0-9A-Fa-f]{64}) SERVERNONCE=([0-9A-Fa-f]{64})/.exec(r);
-      if (!/^250[ -]/m.test(r) || !m) return "Tor control port does not support SAFECOOKIE";
-      const serverNonce = Buffer.from(m[2], "hex");
-      const hmac = (key) => createHmac("sha256", key).update(Buffer.concat([cookie, clientNonce, serverNonce])).digest();
-      const expect = hmac("Tor safe cookie authentication server-to-controller hash");
-      if (!timingSafeEqual(expect, Buffer.from(m[1], "hex"))) return "Tor control port failed SAFECOOKIE server verification (not the Tor that owns the cookie)";
-      const a = await controlExchange(conn, "AUTHENTICATE " + hmac("Tor safe cookie authentication controller-to-server hash").toString("hex") + "\r\n");
-      if (!/^250[ -]/m.test(a)) return "Tor control port refused authentication";
+  if (unix) {
+    const p1 = await unixSocketProblem(tc.socket, cookieUid, "Tor control socket");
+    if (p1) return p1;
+    if (cfg.torSocksPath) {
+      const p2 = await unixSocketProblem(cfg.torSocksPath, cookieUid, "Tor SOCKS socket");
+      if (p2) return p2;
     }
-    const b = await controlExchange(conn, "GETINFO status/bootstrap-phase\r\n");
+  }
+  const deadline = Date.now() + timeoutMs;
+  const conn = unix ? net.connect(tc.socket) : net.connect(+tc.port || 9051, tc.host || "127.0.0.1");
+  conn.on("error", () => {});   // late errors after a rejection are not fatal
+  try {
+    await connectBounded(conn, deadline);
+    const clientNonce = randomBytes(32);
+    const r = await controlExchange(conn, "AUTHCHALLENGE SAFECOOKIE " + clientNonce.toString("hex") + "\r\n", deadline);
+    const m = /SERVERHASH=([0-9A-Fa-f]{64}) SERVERNONCE=([0-9A-Fa-f]{64})/.exec(r);
+    if (!/^250[ -]/m.test(r) || !m) return "Tor control endpoint does not support SAFECOOKIE";
+    const serverNonce = Buffer.from(m[2], "hex");
+    const hmac = (key) => createHmac("sha256", key).update(Buffer.concat([cookie, clientNonce, serverNonce])).digest();
+    const expect = hmac("Tor safe cookie authentication server-to-controller hash");
+    if (!timingSafeEqual(expect, Buffer.from(m[1], "hex"))) return "Tor control endpoint failed SAFECOOKIE server verification (not the Tor that owns the cookie)";
+    const a = await controlExchange(conn, "AUTHENTICATE " + hmac("Tor safe cookie authentication controller-to-server hash").toString("hex") + "\r\n", deadline);
+    if (!/^250[ -]/m.test(a)) return "Tor control endpoint refused authentication";
+    const b = await controlExchange(conn, "GETINFO status/bootstrap-phase\r\n", deadline);
     if (!/BOOTSTRAP PROGRESS=100/.test(b)) return "Tor has not bootstrapped to 100%";
-    const l = await controlExchange(conn, "GETINFO net/listeners/socks\r\n");
+    const l = await controlExchange(conn, "GETINFO net/listeners/socks\r\n", deadline);
     const listeners = [...l.matchAll(/"([^"]*)"/g)].map((x) => x[1]);
     const want = cfg.torSocksPath ? "unix:" + cfg.torSocksPath : null;
     const mt = mirrorTorCfg(cfg, torCfg);
@@ -498,8 +538,8 @@ export async function checkTorPath(cfg, { torCfg = probeCfg() } = {}) {
     if (!found) return "the SOCKS endpoint in use is not a listener of the Tor we authenticated to";
     return null;
   } catch (e) {
-    return "Tor control connection failed (" + (e.code || e.message) + ")";
-  } finally { clearTimeout(timer); conn.destroy(); }
+    return e.message;
+  } finally { conn.destroy(); }
 }
 
 export function mirrorTorCfg(cfg, torCfg = probeCfg()) {

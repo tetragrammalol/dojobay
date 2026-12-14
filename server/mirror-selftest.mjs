@@ -661,5 +661,82 @@ CLOCK = NOW.getTime();
     ok(logs.some((l) => /AUTO-ADD mainnet-new/.test(l)) && st2.added_since_last_run === 1, "residual 2: every auto-added listing is logged and counted");
   } finally { await rm(sdir, { recursive: true, force: true }); }
 }
+
+// ---- Q1, Q2, K4 systemd ---------------------------------------------------------
+{
+  const { checkTorPath, torPathConfigured, parseConfig: pc } = await import("../scripts/mirror-sync.mjs");
+  const { writeFileSync, chmodSync, existsSync } = await import("node:fs");
+  const { createHmac, randomBytes } = await import("node:crypto");
+  const cookie = Buffer.alloc(32, 7);
+  const safeHandler = (seen, listeners) => (c) => c.on("data", (d) => { const line = d.toString(); seen.push(line);
+    if (line.startsWith("AUTHCHALLENGE SAFECOOKIE ")) {
+      const cn = Buffer.from(line.trim().split(" ")[2], "hex"); const sn = randomBytes(32);
+      const h = createHmac("sha256", "Tor safe cookie authentication server-to-controller hash").update(Buffer.concat([cookie, cn, sn])).digest("hex");
+      c.write("250 AUTHCHALLENGE SERVERHASH=" + h + " SERVERNONCE=" + sn.toString("hex") + "\r\n");
+    } else if (line.startsWith("AUTHENTICATE")) c.write("250 OK\r\n");
+    else if (line.includes("bootstrap")) c.write("250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100\r\n250 OK\r\n");
+    else if (line.includes("listeners")) c.write("250-net/listeners/socks=" + listeners.map((x) => JSON.stringify(x)).join(" ") + "\r\n250 OK\r\n");
+  });
+  const dir = await mkdtemp(path.join(tmpdir(), "mirror-q-"));
+  try {
+    const ck = path.join(dir, "cookie"); writeFileSync(ck, cookie, { mode: 0o600 });
+    // Q1: silent TCP server
+    const silent = net.createServer(() => {});
+    await new Promise((res) => silent.listen(0, "127.0.0.1", () => res(null)));
+    let t0 = Date.now();
+    let v = await Promise.race([checkTorPath(pc({ onion: ORACLE, paymentCode: operator.code, torControl: { port: /** @type {net.AddressInfo} */ (silent.address()).port, cookieFile: ck } }), { timeoutMs: 700 }),
+      new Promise((res) => setTimeout(() => res("__HUNG__"), 5000))]);
+    silent.close();
+    ok(v !== "__HUNG__" && /in time/.test(String(v)) && Date.now() - t0 < 5000, "Q1: a silent control port is refused within the timeout (" + v + ")");
+
+    // Q1 through mirrorSync: gate refusal is logged, lock released
+    const sdir = path.join(dir, "state");
+    const logs = [];
+    const store = memStore([record(A, { origin: "oracle" })]);
+    const silent2 = net.createServer(() => {});
+    await new Promise((res) => silent2.listen(0, "127.0.0.1", () => res(null)));
+    const realCheck = (c) => checkTorPath(c, { timeoutMs: 700 });
+    const r = await Promise.race([mirrorSync({ config: { onion: ORACLE, paymentCode: operator.code, torControl: { port: /** @type {net.AddressInfo} */ (silent2.address()).port, cookieFile: ck } },
+      store, now: NOW, log: (...a) => logs.push(a.join(" ")), dataDir: dir, serverDir: sdir, seedNodes: [], fetchDoc: docs([A]), checkTor: realCheck }),
+      new Promise((res) => setTimeout(() => res({ ok: false, error: "__HUNG__" }), 6000))]);
+    silent2.close();
+    ok(!r.ok && /Tor path check failed: .*in time/.test(r.error || "") && logs.some((l) => /FAILED - Tor path check failed/.test(l)), "Q1: a silent control port fails the run and is logged");
+    ok(!existsSync(path.join(sdir, "mirror.lock")), "Q1: the lock is released after the refusal");
+
+    // Q2: unix socket in a world-writable directory
+    const udir = path.join(dir, "u"); const { mkdir } = await import("node:fs/promises");
+    await mkdir(udir);
+    const sock = path.join(udir, "control"), socks = path.join(udir, "socks");
+    let seen = [];
+    const us = net.createServer(safeHandler(seen, ["unix:" + socks]));
+    await new Promise((res) => us.listen(sock, () => res(null)));
+    const ss = net.createServer(() => {});
+    await new Promise((res) => ss.listen(socks, () => res(null)));
+    chmodSync(udir, 0o777);
+    const ucfg = pc({ onion: ORACLE, paymentCode: operator.code, torSocksPath: socks, torControl: { socket: sock, cookieFile: ck } });
+    v = await checkTorPath(ucfg);
+    ok(v !== null && /writable by group or others/.test(v) && seen.length === 0, "Q2: a control socket in a group/world writable directory is refused before anything is sent");
+    chmodSync(udir, 0o700);
+    v = await checkTorPath(ucfg);
+    ok(v === null, "Q2 control: a SAFECOOKIE unix control socket in a private directory owned by the cookie owner passes (" + v + ")");
+    ok(seen.length > 0 && !seen.some((l) => /AUTHENTICATE 0707/.test(l)) && seen.some((l) => /AUTHCHALLENGE SAFECOOKIE/.test(l)), "Q2: the raw cookie is never sent over the unix socket");
+    chmodSync(socks, 0o600);
+    us.close(); ss.close();
+
+    // Q2: owner mismatch cannot be created without another uid; check a non-socket path instead
+    const notsock = path.join(udir, "file"); writeFileSync(notsock, "x");
+    v = await checkTorPath(pc({ onion: ORACLE, paymentCode: operator.code, torSocksPath: socks, torControl: { socket: notsock, cookieFile: ck } }));
+    ok(v !== null && /not a socket|not owned/.test(v), "Q2: a control path that is not a socket is refused (" + v + ")");
+
+    // K4 under systemd
+    const prev = { n: process.env.NODE_ENV, t: process.env.MIRROR_TEST, i: process.env.INVOCATION_ID };
+    process.env.MIRROR_TEST = "1"; process.env.INVOCATION_ID = "abc";
+    ok(torPathConfigured(pc({ onion: ORACLE, paymentCode: operator.code, insecureTor: true })) !== null, "K4: insecureTor is refused under systemd even in test mode");
+    delete process.env.INVOCATION_ID;
+    ok(torPathConfigured(pc({ onion: ORACLE, paymentCode: operator.code, insecureTor: true })) === null, "K4 control: insecureTor is allowed in test mode outside systemd");
+    if (prev.i !== undefined) process.env.INVOCATION_ID = prev.i;
+    if (prev.t === undefined) delete process.env.MIRROR_TEST; else process.env.MIRROR_TEST = prev.t;
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
 ok(MIRRORED_FIELDS.includes("payload") && MIRRORED_FIELDS.includes("signed"), "the signed payload is always mirrored together with its signature");
 console.log("\n" + passed + " assertions passed");
