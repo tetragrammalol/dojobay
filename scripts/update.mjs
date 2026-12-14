@@ -61,6 +61,37 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_TIMEOUT_MS = 45000;
 export const DEFAULT_CONCURRENCY = 3;
 
+// Tor readiness. A cycle started while Tor is still bootstrapping (after a boot
+// or a restart) sees every node fail, which is the fault case below. Waiting
+// for the SOCKS listener first, and re-probing once after a pause when a whole
+// cycle fails, turns most of those into a normal cycle instead of a fault.
+const TOR_WAIT_MS = +(process.env.TOR_WAIT_MS || 120000);
+const RETRY_ROUNDS = +(process.env.PROBE_RETRY_ROUNDS || 1);
+const RETRY_DELAY_MS = +(process.env.PROBE_RETRY_DELAY_MS || 60000);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** True when something answers the SOCKS5 greeting on host:port. */
+export function socksReady(host, port, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, host);
+    const done = (ok) => { clearTimeout(t); s.destroy(); resolve(ok); };
+    const t = setTimeout(() => done(false), timeoutMs);
+    s.on("connect", () => s.write(Buffer.from([5, 1, 0])));
+    s.on("data", (d) => done(d.length >= 2 && d[0] === 5 && d[1] === 0));
+    s.on("error", () => done(false));
+  });
+}
+
+/** Wait up to waitMs for the SOCKS listener; false if it never came up (the cycle still runs and reports its own fault). */
+export async function waitForTor(cfg, waitMs = TOR_WAIT_MS, stepMs = 5000) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    if (await socksReady(cfg.proxyHost, cfg.proxyPort)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(Math.min(stepMs, Math.max(0, deadline - Date.now())));
+  }
+}
+
 const CFG = {
   proxyHost: process.env.TOR_SOCKS_HOST || "127.0.0.1",
   proxyPort: +(process.env.TOR_SOCKS_PORT || 9050),
@@ -634,11 +665,19 @@ async function main() {
   const ts = stamps(now);
   console.error(`[${ts.isoSec}] probing ${dojos.nodes.length} nodes via socks5h://${CFG.proxyHost}:${CFG.proxyPort} (timeout ${CFG.timeoutMs}ms, concurrency ${CFG.concurrency})`);
 
-  const results = await pool(dojos.nodes, CFG.concurrency, async (n) => {
+  if (!(await waitForTor(CFG))) console.error("  Tor's SOCKS port did not answer within " + Math.round(TOR_WAIT_MS / 1000) + "s; probing anyway");
+  const round = () => pool(dojos.nodes, CFG.concurrency, async (n) => {
     const url = n?.payload?.pairing?.url;
     if (!url) return { up: false, reason: "no pairing url", ms: 0 };
     return probe(url, { ...CFG, apikey: n?.payload?.pairing?.apikey, network: n.network });
   });
+  let results = await round();
+  for (let i = 0; i < RETRY_ROUNDS && dojos.nodes.length > 0 && results.every((r) => !r.up); i++) {
+    console.error("  every node failed; waiting " + Math.round(RETRY_DELAY_MS / 1000) + "s and probing once more (Tor may still be starting)");
+    await sleep(RETRY_DELAY_MS);
+    await waitForTor(CFG);
+    results = await round();
+  }
 
   // ---- did this cycle learn anything? ----
   //
@@ -692,7 +731,9 @@ async function main() {
     // measuring the age of real data rather than the age of a failure.
     const fresh = await readJSON(dojosPath, null);
     if (fresh) {
-      fresh.probe_fault = { at: ts.isoSec, nodes: dojos.nodes.length };
+      // since/cycles say how long this has been going on, for the status page and any monitor.
+      const was = fresh.probe_fault;
+      fresh.probe_fault = { at: ts.isoSec, nodes: dojos.nodes.length, since: was?.since || ts.isoSec, cycles: (was?.cycles || 0) + 1 };
       await writeJSONAtomic(dojosPath, fresh);
     }
     console.error(`[${ts.isoSec}] every one of ${dojos.nodes.length} nodes failed, which is`

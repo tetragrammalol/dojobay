@@ -89,6 +89,10 @@ export interface StoreRecord {
   updated_at?: string;
   /** Provenance when the record arrived via scripts/bootstrap-import. */
   source?: string;
+  /** Who owns this listing: "oracle" records are mirrored exactly by scripts/mirror-sync.mjs; anything else (or absent) is local and never touched by it. */
+  origin?: "oracle" | "local";
+  /** Set by the mirror sync when it hides an oracle listing the oracle dropped: it is deleted after the grace period. */
+  mirror?: { hidden_at?: string; reason?: string };
 }
 
 /** A verified operator domain, keyed by payment code. */

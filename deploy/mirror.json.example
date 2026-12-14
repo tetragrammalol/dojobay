@@ -1,0 +1,15 @@
+{
+  "onion": "<the upstream directory's 56-character v3 address>.onion",
+  "paymentCode": "<the upstream operator's BIP47 payment code, copied from its data/operator.json>",
+  "label": "the oracle",
+  "adoptLegacy": false,
+  "adoptIds": [],
+  "localIds": [],
+  "localCodes": [],
+  "graceDays": 14,
+  "maxRemovePct": 30,
+  "intervalHours": 24,
+  "jitterMinutes": 120,
+  "timeoutMs": 60000,
+  "retries": 3
+}

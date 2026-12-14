@@ -627,7 +627,7 @@ async function loadJSON(url){
       </div>
       <div class="fresh${FRESH.stale?" stale":""}"><span class="dot"></span><b>${active}</b> of ${list.length} active
         <span class="sep">·</span> checked ${esc(gen)}
-        <span class="sep">·</span> re-checks every ${FRESH.intervalMin} min</div>
+        <span class="sep">·</span> re-checks every ${FRESH.intervalMin} min ${mirrorLine()}</div>
     </div>
 
     <main class="wrap">
@@ -1240,6 +1240,20 @@ async function loadJSON(url){
     }catch(e){ /* no version file: show nothing */ }
   }
 
+  // "Mirrors the oracle as of …". Only present when this instance mirrors an
+  // upstream directory (scripts/mirror-sync.mjs writes data/mirror-status.json).
+  // Shows when the last successful sync was, and says so when syncing is failing.
+  let MIRROR = null;
+  async function loadMirror(){
+    try{ MIRROR = await loadJSON("data/mirror-status.json"); if(DOJOS) render(); }catch(e){ /* not a mirror */ }
+  }
+  function mirrorLine(){
+    if(!MIRROR || !MIRROR.last_success) return "";
+    const when = String(MIRROR.last_success).replace("T"," ").slice(0,16)+" UTC";
+    return '<span class="sep">·</span> Mirrors '+esc(MIRROR.label||"the oracle")+' as of '+esc(when)
+      + (MIRROR.ok===false ? ' <span class="sep">·</span> <b>last sync failed</b>' : "");
+  }
+
   // ================= Admin console (/admin) =================================
   // Reuses the Auth47 login flow. A session whose payment code is in the
   // backend's ADMIN_PAYMENT_CODES sees a moderation panel; others are refused.
@@ -1740,6 +1754,7 @@ async function loadJSON(url){
       scheduleRefresh();
       loadVersion();
       loadOperator();
+      loadMirror();
     }catch(e){ showLoadError(e); }
   })();
 })();

@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node index.mjs",
     "build-public": "node build-public.mjs",
-    "test": "node selftest.mjs"
+    "test": "node selftest.mjs && node mirror-selftest.mjs"
   },
   "dependencies": {
     "@dojo-tools/auth47": "2.0.0",

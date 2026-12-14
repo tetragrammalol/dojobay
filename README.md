@@ -490,6 +490,33 @@ would be another operator publishing here. Verified domain badges are never
 imported as verified; the claim comes across and your own DNS sweep has to see
 the TXT record before a badge appears.
 
+### Mirroring an upstream directory
+
+An instance can follow another Dojo Bay and still keep listings of its own.
+Copy \`deploy/mirror.json.example\` to \`server/data/mirror.json\` and fill in the
+upstream's address and its operator's payment code (read it from the upstream's
+\`data/operator.json\` and check it with someone you trust: it is the one value
+the whole mirror rests on). The backend then polls the upstream over Tor about
+once a day, at a random time, and reconciles it with the store:
+
+- Every record carries an \`origin\`: \`oracle\` (mirrored exactly) or \`local\`.
+  Records without a marker are local, except those imported from the upstream
+  with \`bootstrap-import\` or adopted in the config (\`adoptLegacy\`, \`adoptIds\`).
+  The seed anchor and local records are never changed or removed.
+- Nothing is read from the upstream until its \`operator.json\` verifies for its
+  onion and names the pinned payment code, and a listing whose signed pairing
+  block does not verify is never applied.
+- New listings are added, changed ones updated (payload, signature and details;
+  probe results stay your own). A listing the upstream drops is hidden at once
+  and deleted after \`graceDays\` (14), and restored if it comes back. A run that
+  would hide more than \`maxRemovePct\` of the mirrored listings is refused.
+- \`data/mirror-status.json\` records the last attempt and success, and the page
+  shows "Mirrors the oracle as of …" (and says when the last sync failed).
+
+\`node scripts/mirror-sync.mjs --dry-run\` prints the plan and writes nothing, and is
+safe while the service runs. \`--apply\` from the command line refuses while
+\`dojobay-server.service\` is up, like the other write tools.
+
 ## Maintaining an instance
 
 Six scripts live in `server/` and are run on the instance itself, not in CI.

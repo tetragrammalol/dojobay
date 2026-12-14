@@ -1122,6 +1122,33 @@ if (process.env.DOMAIN_SWEEP !== "0") {
   sweepRejected().catch(() => {});
 }
 
+// Daily mirror of an upstream directory, when server/data/mirror.json exists
+// (scripts/mirror-sync.mjs). In the backend for the same reason as the sweeps
+// above: this process owns the store. The next run is scheduled from the last
+// attempt recorded in data/mirror-status.json, with jitter, so a restart does
+// not trigger an extra poll of the upstream.
+async function scheduleMirror() {
+  try {
+    const m = await import("../scripts/mirror-sync.mjs");
+    const config = await m.loadConfigFile();
+    if (!config) return;
+    const dataDir = process.env.PUBLIC_DATA_DIR || path.join(ROOT, "data");
+    const status = JSON.parse(await readFile(path.join(dataDir, m.STATUS_FILE), "utf8").catch(() => "{}"));
+    const delay = m.nextRunDelayMs(config, status);
+    console.log("[mirror] next sync in " + Math.round(delay / 60000) + " minutes");
+    const t = setTimeout(async () => {
+      try {
+        const r = await m.mirrorSync({ config, log: (l: string) => console.log("[mirror] " + l) });
+        const c = r.counts || {};
+        if (r.ok && (c.add || c.update || c.restore || c.hide || c.delete)) await tryRebuild();
+      } catch (e) { console.error("[mirror] run failed:", (e as Error).message); }
+      scheduleMirror().catch(() => {});
+    }, delay);
+    t.unref?.();
+  } catch (e) { console.error("[mirror] not scheduled:", (e as Error).message); }
+}
+if (process.env.MIRROR_SYNC !== "0") scheduleMirror().catch(() => {});
+
 // ---- server ----------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
   try {
