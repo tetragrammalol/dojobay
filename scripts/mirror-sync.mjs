@@ -43,7 +43,7 @@
 // because store.ts holds the store in memory as a single writer. The backend
 // and the command line also share a lock file.
 import { readFile, writeFile, rename, mkdir, open, stat, unlink, utimes } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import net from "node:net";
 import path from "node:path";
@@ -64,9 +64,31 @@ const ONION = /^[a-z2-7]{56}\.onion$/;
 const PAYCODE = /^PM8T[1-9A-HJ-NP-Za-km-z]{100,120}$/;
 const DAY = 86400000;
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+/**
+ * K2: the key for pairing matching is the 56-character v3 onion label. Upstream
+ * pairing URLs must be plain http://<label>.onion[/path]: no https, port,
+ * userinfo, query, fragment, subdomain, dot segments or empty segments.
+ * Returns the label, or null when the URL is not acceptable.
+ */
+export function onionLabel(u) {
+  if (typeof u !== "string" || u !== u.trim() || /[?#@\s\\]/.test(u)) return null;
+  const m = /^http:\/\/([a-z2-7]{56})\.onion(\/[^]*)?$/.exec(u);
+  if (!m) return null;
+  if (m[2] !== undefined) {
+    const segs = m[2].slice(1).split("/");
+    if (segs.length && segs[segs.length - 1] === "") segs.pop();   // one trailing slash is fine
+    if (segs.some((x) => x === "" || x === "." || x === "..")) return null;
+  }
+  return m[1];
+}
+/** Matching key for stored records and seeds, which may predate the strict rule: the onion label if one is present. */
 const pairingKey = (n) => {
   const u = n?.payload?.pairing?.url;
-  return typeof u === "string" && u ? u.trim().toLowerCase().replace(/\/+$/, "") : null;
+  if (typeof u !== "string" || !u) return null;
+  const strict = onionLabel(u);
+  if (strict) return strict;
+  const m = /([a-z2-7]{56})\.onion(?![a-z0-9])/i.exec(u);
+  return m ? m[1].toLowerCase() : u.trim().toLowerCase().replace(/\/+$/, "");
 };
 const clamp = (v, lo, hi, dflt) => (Number.isFinite(+v) ? Math.min(hi, Math.max(lo, +v)) : dflt);
 
@@ -98,7 +120,6 @@ export function parseConfig(raw) {
     torControl: c.torControl && typeof c.torControl === "object" ? c.torControl : null,
     // Tests and local rehearsals only. Production must use a unix SocksPort or an authenticated control-port check.
     insecureTor: c.insecureTor === true,
-    paynymLookup: c.paynymLookup !== false,
   };
 }
 
@@ -198,7 +219,7 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
     const why = !n || typeof n !== "object" ? "not an object"
       : !SAFE_ID.test(String(n.id || "")) ? "unsafe id"
       : n.network !== "mainnet" && n.network !== "testnet" ? "unknown network"
-      : !pairingKey(n) ? "no pairing url"
+      : !onionLabel(n?.payload?.pairing?.url) ? "pairing url is not plain http://<56-char onion>.onion[/path]"
       : typeof n.paymentCode !== "string" || !PAYCODE.test(n.paymentCode) ? "no valid payment code"
       : metadataProblem(n);
     if (why) { if (n && typeof n.id === "string") listedButInvalid.add(n.id); skipped.push({ id: (n && n.id) ?? "?", why }); continue; }
@@ -270,9 +291,13 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
         if ((slug && slugify(m.name) === slug && m.network === n.network) || (nym && nymKey(m.paynym) === nym)) { clash = m.id; break; }
       }
       if (clash) { skipped.push({ id: n.id, why: "name or paynym already used by " + clash + ", which has a different owner" }); continue; }
-      // R2: publish a paynym only when it was resolved to the signer's code.
+      // K1: publish an upstream paynym only if it is exactly the paynym already
+      // stored on a record owned by the same code. No lookup is made.
       let node = n;
-      if (nym && !(verifiedNyms && verifiedNyms.has(n.id))) node = { ...n, paynym: null };
+      if (nym) {
+        const storedSame = records.some((r) => !r.mirror?.shadow && typeof r.paynym === "string" && r.paynym === n.paynym && ownsIt(r.paymentCodes));
+        if (!storedSame) node = { ...n, paynym: null };
+      }
       actions.push({ type: "add", id: n.id, node });
       continue;
     }
@@ -399,53 +424,82 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- Tor path hardening -------------------------------------------------------
+/** K4: insecureTor is honoured only under NODE_ENV=test or MIRROR_TEST=1. */
+export const testMode = () => process.env.NODE_ENV === "test" || process.env.MIRROR_TEST === "1";
+
 /**
- * Optional checks that the SOCKS endpoint we talk to really is Tor:
- *   torSocksPath: connect through a unix SOCKS socket (only tor and its group can reach it)
- *   torControl:   { port|socket, cookieFile|password } ask Tor's control port for bootstrap-phase=100
- * Returns null when fine, or a reason to refuse the run.
+ * K3: the production gate needs either
+ *   - a unix SocksPort (torSocksPath) plus a unix ControlSocket (torControl.socket) with cookie auth over that socket, or
+ *   - a TCP control port with cookie auth done by SAFECOOKIE, where the server proves it knows the cookie (SERVERHASH).
+ * A cookie or password is never sent to a TCP port. After authenticating, Tor must report bootstrap 100% and
+ * its SOCKS listeners (GETINFO net/listeners/socks) must include the SOCKS endpoint the sync uses.
  */
-/** R4: the scheduled sync refuses unless a unix SocksPort or an authenticated control-port check is configured. */
 export function torPathConfigured(cfg) {
-  if (cfg.insecureTor) return null;
-  if (cfg.torSocksPath) return null;
+  if (cfg.insecureTor) return testMode() ? null : "insecureTor is set but this is not a test run (NODE_ENV=test); refusing to sync";
   const tc = cfg.torControl;
-  if (tc && (tc.cookieFile || tc.password)) return null;
-  return "no trusted Tor path configured: set torSocksPath (a unix SocksPort) or torControl with cookieFile or password; see CATCHUP.md";
+  if (cfg.torSocksPath && tc && typeof tc.socket === "string" && tc.socket.startsWith("/") && tc.cookieFile) return null;
+  if (tc && !tc.socket && tc.cookieFile) return null;
+  return "no trusted Tor path configured: set torSocksPath (a unix SocksPort) together with torControl.socket (a unix ControlSocket) and cookieFile, or torControl with a TCP port and cookieFile (SAFECOOKIE); see CATCHUP.md";
+}
+
+function controlExchange(conn, send) {
+  // Collect one complete reply (lines until one starting with "250 " or an error code).
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    const onData = (d) => {
+      buf += d.toString("utf8");
+      const lines = buf.split("\r\n");
+      if (lines.length < 2) return;
+      const complete = lines.slice(0, -1);
+      if (complete.some((l) => /^\d{3} /.test(l))) { conn.off("data", onData); resolve(buf); }
+    };
+    conn.on("data", onData);
+    conn.once("error", reject);
+    if (send) conn.write(send);
+  });
 }
 
 export async function checkTorPath(cfg, { torCfg = probeCfg() } = {}) {
   const missing = torPathConfigured(cfg);
   if (missing) return missing;
+  if (cfg.insecureTor) return null;
   const tc = cfg.torControl;
-  if (!tc) return null;
-  if (!tc.cookieFile && !tc.password && !cfg.insecureTor) return "torControl needs cookieFile or password (an unauthenticated control port proves nothing)";
-  return await new Promise((resolve) => {
-    const s = tc.socket ? net.connect(tc.socket) : net.connect(+tc.port || 9051, tc.host || "127.0.0.1");
-    let buf = "", stage = 0, auth = "";
-    const done = (v) => { clearTimeout(t); s.destroy(); resolve(v); };
-    const t = setTimeout(() => done("Tor control port did not answer"), 10000);
-    s.on("error", (e) => done("Tor control port: " + ((/** @type {any} */ (e)).code || e.message)));
-    s.on("connect", async () => {
-      try {
-        if (tc.cookieFile) auth = "AUTHENTICATE " + (await readFile(tc.cookieFile)).toString("hex") + "\r\n";
-        else if (tc.password) auth = "AUTHENTICATE \"" + String(tc.password).replace(/["\\]/g, "") + "\"\r\n";
-        else auth = "AUTHENTICATE\r\n";
-        s.write(auth);
-      } catch (e) { done("Tor control cookie unreadable (" + (e.code || e.message) + ")"); }
-    });
-    s.on("data", (d) => {
-      buf += d.toString("utf8");
-      if (!buf.endsWith("\r\n")) return;
-      if (stage === 0) {
-        if (!/^250/m.test(buf)) return done("Tor control port refused authentication");
-        stage = 1; buf = ""; s.write("GETINFO status/bootstrap-phase\r\n");
-      } else {
-        const ok = /BOOTSTRAP PROGRESS=100/.test(buf);
-        done(ok ? null : "Tor has not bootstrapped to 100%");
-      }
-    });
-  });
+  const unix = typeof tc.socket === "string" && tc.socket.startsWith("/");
+  let cookie;
+  try { cookie = await readFile(tc.cookieFile); } catch (e) { return "Tor control cookie unreadable (" + (e.code || e.message) + ")"; }
+  if (cookie.length !== 32) return "Tor control cookie has the wrong length";
+  const conn = unix ? net.connect(tc.socket) : net.connect(+tc.port || 9051, tc.host || "127.0.0.1");
+  const timer = setTimeout(() => conn.destroy(), 15000);
+  try {
+    await new Promise((resolve, reject) => { conn.once("connect", resolve); conn.once("error", reject); });
+    if (unix) {
+      const r = await controlExchange(conn, "AUTHENTICATE " + cookie.toString("hex") + "\r\n");
+      if (!/^250[ -]/m.test(r)) return "Tor control socket refused authentication";
+    } else {
+      const clientNonce = randomBytes(32);
+      const r = await controlExchange(conn, "AUTHCHALLENGE SAFECOOKIE " + clientNonce.toString("hex") + "\r\n");
+      const m = /SERVERHASH=([0-9A-Fa-f]{64}) SERVERNONCE=([0-9A-Fa-f]{64})/.exec(r);
+      if (!/^250[ -]/m.test(r) || !m) return "Tor control port does not support SAFECOOKIE";
+      const serverNonce = Buffer.from(m[2], "hex");
+      const hmac = (key) => createHmac("sha256", key).update(Buffer.concat([cookie, clientNonce, serverNonce])).digest();
+      const expect = hmac("Tor safe cookie authentication server-to-controller hash");
+      if (!timingSafeEqual(expect, Buffer.from(m[1], "hex"))) return "Tor control port failed SAFECOOKIE server verification (not the Tor that owns the cookie)";
+      const a = await controlExchange(conn, "AUTHENTICATE " + hmac("Tor safe cookie authentication controller-to-server hash").toString("hex") + "\r\n");
+      if (!/^250[ -]/m.test(a)) return "Tor control port refused authentication";
+    }
+    const b = await controlExchange(conn, "GETINFO status/bootstrap-phase\r\n");
+    if (!/BOOTSTRAP PROGRESS=100/.test(b)) return "Tor has not bootstrapped to 100%";
+    const l = await controlExchange(conn, "GETINFO net/listeners/socks\r\n");
+    const listeners = [...l.matchAll(/"([^"]*)"/g)].map((x) => x[1]);
+    const want = cfg.torSocksPath ? "unix:" + cfg.torSocksPath : null;
+    const mt = mirrorTorCfg(cfg, torCfg);
+    const hostPort = (mt.proxyHost || "127.0.0.1") + ":" + (mt.proxyPort || 9050);
+    const found = want ? listeners.includes(want) : listeners.some((x) => x === hostPort || x === "localhost:" + (mt.proxyPort || 9050));
+    if (!found) return "the SOCKS endpoint in use is not a listener of the Tor we authenticated to";
+    return null;
+  } catch (e) {
+    return "Tor control connection failed (" + (e.code || e.message) + ")";
+  } finally { clearTimeout(timer); conn.destroy(); }
 }
 
 export function mirrorTorCfg(cfg, torCfg = probeCfg()) {
@@ -508,7 +562,8 @@ async function acquireLock(dir) {
       const h = await open(file, "wx", 0o600);
       await h.writeFile(String(process.pid));
       await h.close();
-      const beat = setInterval(() => { const t = new Date(); utimes(file, t, t).catch(() => {}); }, 60000);
+      let beatWarned = false;
+      const beat = setInterval(() => { const t = new Date(); utimes(file, t, t).catch((e) => { if (!beatWarned) { beatWarned = true; console.error("mirror: lock heartbeat failed: " + (e.code || e.message)); } }); }, 60000);
       beat.unref?.();
       return async () => { clearInterval(beat); await unlink(file).catch((e) => { if (e.code !== "ENOENT") console.error("mirror: could not remove lock: " + e.message); }); };
     } catch (e) {
@@ -532,15 +587,16 @@ const publicStatus = (s) => ({ ok: s.ok !== false, last_success: s.last_success 
 /**
  * One sync run. Fetchers, the store and the clock are injectable for the tests.
  * @param {{ config?: any, dryRun?: boolean, adopt?: boolean, log?: (...a: any[]) => void, now?: Date,
- *   fetchDoc?: (p: string) => Promise<any>, fetchCodes?: (nym: string) => Promise<any[]>,
+ *   fetchDoc?: (p: string) => Promise<any>,
  *   store?: any, seedNodes?: any[], dataDir?: string, serverDir?: string, checkTor?: ((cfg: any) => Promise<string|null>) | null }} [opts]
  * @returns {Promise<{ok:boolean, dryRun:boolean, plan:any, counts:any, error?:string}>}
  */
 export async function mirrorSync({
   config, dryRun = false, adopt = false, log = console.error, now = new Date(),
-  fetchDoc, fetchCodes, store, seedNodes, dataDir = DATA_DIR(), serverDir = SERVER_DIR(), checkTor = null,
+  fetchDoc, store, seedNodes, dataDir = DATA_DIR(), serverDir = SERVER_DIR(), checkTor = null,
 } = {}) {
   const cfg = parseConfig(config);
+  if (cfg.insecureTor) log("mirror: WARNING - insecureTor is set: the Tor path is NOT verified" + (testMode() ? " (test run)" : "; the run will be refused"));
   const { verifyOperatorDoc, notificationAddresses } = await crypto();
   store = store || (await import("../server/store.ts")).store;
   fetchDoc = fetchDoc || ((p) => fetchOracleJSON(cfg, p, { log }));
@@ -623,32 +679,31 @@ export async function mirrorSync({
     const snapshot = JSON.stringify(records);
     ({ notificationAddresses: notifyAddrs } = await crypto());
 
-    // R2: a paynym is published only if it resolves to a code list holding the signer's code.
-    const verifiedNyms = new Set();
-    const nymCodes = fetchCodes || (cfg.paynymLookup ? (await import("../server/paynym.mjs")).fetchNymCodes : null);
-    if (nymCodes) {
-      const ids = new Set(records.map((r) => r.id));
-      for (const n of dojos.nodes) {
-        if (!n || typeof n !== "object" || ids.has(n.id) || !nymKey(n.paynym) || typeof n.signed !== "string") continue;
-        const vr = verifyListing(n);
-        if (!vr.ok) continue;
-        const codes = await Promise.resolve(nymCodes(n.paynym)).catch(() => []);
-        const list = (Array.isArray(codes) ? codes : []).map((c) => (typeof c === "string" ? c : c && c.code)).filter(Boolean);
-        const addr = vr.address;
-        if (list.some((c) => c === vr.signerCode || c === n.paymentCode || (addr && notifyAddrs(c).includes(addr)))) verifiedNyms.add(n.id);
-      }
-    }
-
     // 3) plan
+    // Residual 1: on the first run (and the one-time --adopt run) seed the per-listing
+    // block history from every block currently in the store, so a block a listing
+    // already had cannot be replayed later as if it were new.
+    if (!prevState.seenBlocks || adopt) {
+      const seeded = { ...(prevState.seenBlocks || {}) };
+      for (const r of records) {
+        if (typeof r.signed !== "string" || !r.signed) continue;
+        const h = blockHash(r.signed);
+        const arr = seeded[r.id] || [];
+        if (!arr.includes(h)) seeded[r.id] = [...arr, h].slice(-20);
+      }
+      prevState.seenBlocks = seeded;
+      base.seenBlocks = seeded;
+    }
     const checkedNodes = [];
     for (const n of dojos.nodes) checkedNodes.push(n && typeof n === "object" ? { ...n, _verified: verifyListing(n) } : n);
-    const plan = planMirror({ oracleNodes: checkedNodes, records, seedNodes: seed, cfg, now, adopt, verifiedNyms,
+    const plan = planMirror({ oracleNodes: checkedNodes, records, seedNodes: seed, cfg, now, adopt,
       state: { window: prevState.window, deleteConfirm: prevState.deleteConfirm, seenBlocks: prevState.seenBlocks },
       verify: (n) => n._verified });
     if (clockJump) for (const a of plan.actions) if (a.type === "delete") { a.type = "keep"; a.why = "deletion held back after a clock jump"; }
     const counts = { add: 0, update: 0, restore: 0, hide: 0, delete: 0, adopt: 0, keep: 0, review: 0, unshadow: 0, rejected: plan.skipped.filter((s) => /signature|no signed|BIP47|payment code/.test(s.why)).length, skipped: plan.skipped.length };
     for (const a of plan.actions) counts[a.type] = (counts[a.type] || 0) + 1;
     log("mirror plan (" + (dryRun ? "dry run" : "apply") + (adopt ? ", adopt" : "") + "): " + plan.mirrored + " mirrored, " + plan.local + " local listing(s) untouched");
+    for (const a of plan.actions) if (a.type === "add") log("  AUTO-ADD " + a.id + (dryRun ? " (planned, dry run)" : "") + ": new listing from " + cfg.label + ", check it");
     for (const a of plan.actions) log("  " + a.type.padEnd(7) + " " + a.id + (a.fields?.length ? "  [" + a.fields.join(",") + "]" : "") + (a.why ? "  " + a.why : ""));
     for (const s of plan.skipped) log("  skip    " + s.id + "  " + s.why);
     if (adopt) {
@@ -686,8 +741,9 @@ export async function mirrorSync({
             payload: n.payload, signed: n.signed, origin: "oracle", source: "mirror", created_at: stamp, updated_at: stamp });
         } else if (a.type === "update" || a.type === "restore") {
           const n = a.node, meta = cleanMeta(n);
-          // An unverified new paynym is not published; keep the stored one.
-          if (nymKey(n.paynym) && nymKey(n.paynym) !== nymKey(rec.paynym) && !verifiedNyms.has(n.id) && !(await nymOkForExisting(n, rec, nymCodes, verifiedNyms))) meta.paynym = rec.paynym ?? null;
+          // K1: an upstream paynym is published only if it is exactly the one already stored on this record.
+          if (n.paynym != null && !(typeof rec.paynym === "string" && rec.paynym === n.paynym)) meta.paynym = null;
+          else meta.paynym = rec.paynym ?? null;
           const next = { ...rec, ...meta, network: n.network, payload: n.payload, signed: n.signed, origin: "oracle", status: "approved", updated_at: stamp };
           // paymentCodes are never changed from upstream data
           delete next.mirror;
@@ -719,7 +775,7 @@ export async function mirrorSync({
     const ok = !counts.errors;
     const done = { ...ahead, ok, error: ok ? null : counts.errors + " change(s) failed; the store may be partly updated",
       last_success: ok ? stamp : base.last_success, source_generated_at: ok ? new Date(gen).toISOString() : base.source_generated_at,
-      counts, mirrored: plan.mirrored,
+      counts, mirrored: plan.mirrored, added_since_last_run: counts.add, insecure_tor: cfg.insecureTor || undefined,
       sticky_abort: ok ? null : { at: stamp, reason: counts.errors + " change(s) failed while applying" } };
     delete done.applying;
     await writeStatus(done);
@@ -730,17 +786,6 @@ export async function mirrorSync({
   } finally {
     if (release) { locked = false; await release(); }
   }
-}
-
-/** Paynym check for an existing listing's new label: resolve it and require the signer's address among its codes. */
-async function nymOkForExisting(n, rec, nymCodes, verifiedNyms) {
-  if (!nymCodes) return false;
-  const vr = verifyListing(n);
-  if (!vr.ok) return false;
-  const codes = await Promise.resolve(nymCodes(n.paynym)).catch(() => []);
-  const list = (Array.isArray(codes) ? codes : []).map((c) => (typeof c === "string" ? c : c && c.code)).filter(Boolean);
-  return list.some((c) => c === vr.signerCode || c === n.paymentCode || (vr.address && notifyAddrs(c).includes(vr.address))
-    || (rec.paymentCodes || []).includes(c));
 }
 
 /** Read server/data/mirror.json (or MIRROR_CONFIG). Returns null when mirroring is not configured. Throws on permission or JSON errors. */

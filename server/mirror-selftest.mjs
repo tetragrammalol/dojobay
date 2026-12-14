@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// The mirror tests use the test-only insecureTor escape hatch, which needs test mode.
+process.env.MIRROR_TEST = "1";
 // Offline self-test for scripts/mirror-sync.mjs: the merge rules, the trust gate
 // and the scheduling helpers. No Tor, no network: the oracle is a fake document
 // signed with a throwaway wallet, and the store is an in-memory object.
@@ -194,7 +196,7 @@ try {
   const before = JSON.stringify([...store.m.values()]);
   const B2 = listing("mainnet-b", "b", { hardware: "upgraded" });
   const D = listing("mainnet-d", "d");
-  const base = { config: cfgRaw, store, now: NOW, log: quiet, dataDir: dir, serverDir: dir, seedNodes: [], fetchCodes: async () => [], fetchDoc: docs([A, B2, D]) };
+  const base = { config: cfgRaw, store, now: NOW, log: quiet, dataDir: dir, serverDir: dir, seedNodes: [], fetchDoc: docs([A, B2, D]) };
 
   let r = await mirrorSync({ ...base, dryRun: true });
   ok(r.ok && r.counts.add === 1 && r.counts.update === 1, "dry run reports the planned changes");
@@ -270,7 +272,7 @@ CLOCK = NOW.getTime();
     ok((await pub()).join() === "mainnet-a,mainnet-anchor", "before mirroring the seed anchor is published");
 
     const run = (nodes, extra = {}) => mirrorSync({ config: cfgRaw, store: realStore, now: NOW, log: quiet, dataDir: pd, serverDir: sd,
-      fetchCodes: async () => [], fetchDoc: docs(nodes), ...extra });
+      fetchDoc: docs(nodes), ...extra });
 
     let r = await run([A, BEACH], { dryRun: true });
     ok(r.ok && r.counts.add === 1 && r.counts.hide === 1, "dry run plans the oracle's listing and the anchor hide");
@@ -452,7 +454,7 @@ CLOCK = NOW.getTime();
   const sdir = await mkdtemp(path.join(tmpdir(), "mirror-rc-"));
   try {
     const reset = async () => { await rm(path.join(sdir, "mirror-state.json"), { force: true }); await rm(path.join(sdir, "mirror.lock"), { force: true }); };
-    const base3 = (store, nodes, extra = {}) => ({ config: cfgRaw, store, now: NOW, log: quiet, dataDir: sdir, serverDir: sdir, seedNodes: [], fetchCodes: async () => [], fetchDoc: docs(nodes), ...extra });
+    const base3 = (store, nodes, extra = {}) => ({ config: cfgRaw, store, now: NOW, log: quiet, dataDir: sdir, serverDir: sdir, seedNodes: [], fetchDoc: docs(nodes), ...extra });
     const AN = listing("mainnet-anchor", "z", { name: "Our Anchor" });
 
     // R1: seed URL under another id, signed by a rogue key
@@ -482,12 +484,18 @@ CLOCK = NOW.getTime();
     await reset();
     store = memStore([record(A, { origin: "oracle" })]);
     const fresh = listing("mainnet-fresh", "q", { name: "Fresh Dojo", paynym: "+freshdojo" });
-    r = await mirrorSync(base3(store, [A, fresh], { fetchCodes: async () => [] }));
+    r = await mirrorSync(base3(store, [A, fresh]));
     ok(store.m.get("mainnet-fresh")?.status === "approved" && store.m.get("mainnet-fresh")?.paynym == null, "R2: an unverified paynym is not published on a new listing");
     await reset();
     store = memStore([record(A, { origin: "oracle" })]);
-    r = await mirrorSync(base3(store, [A, fresh], { fetchCodes: async () => [{ code: nodeOwner.code }] }));
-    ok(store.m.get("mainnet-fresh")?.paynym === "+freshdojo", "R2 control: a paynym that resolves to the signer's code is published");
+    await reset();
+    store = memStore([record(A, { origin: "oracle" }), record(listing("mainnet-old", "w"), { origin: "local", paynym: "+freshdojo" })]);
+    r = await mirrorSync(base3(store, [A, fresh]));
+    ok(store.m.get("mainnet-fresh")?.paynym === "+freshdojo", "K1 control: a paynym already stored for the same owner code is published");
+    await reset();
+    store = memStore([record(A, { origin: "oracle", paynym: "+a" })]);
+    r = await mirrorSync(base3(store, [{ ...A, paynym: "+renamed", hardware: "changed" }]));
+    ok(store.m.get("mainnet-a")?.paynym == null, "K1: an update with a different upstream paynym leaves the paynym empty");
 
     // R5: per-listing rollback
     await reset();
@@ -562,6 +570,95 @@ CLOCK = NOW.getTime();
     ok(lines.some((l) => /local-only/.test(l) && /mainnet-mine/.test(l)), "H3: the adopt dry run lists local-only listings it leaves alone");
     r = await mirrorSync(base3(store, [A], { config: { ...cfgRaw, adoptLegacy: true }, adopt: true }));
     ok(store.m.get("mainnet-mine").status === "approved" && store.m.get("mainnet-mine").origin !== "oracle", "H3: --adopt does not adopt or hide a local-only listing");
+  } finally { await rm(sdir, { recursive: true, force: true }); }
+}
+
+// ---- verdict conditions K1-K4 ---------------------------------------------------
+{
+  const { onionLabel, checkTorPath, parseConfig: pc } = await import("../scripts/mirror-sync.mjs");
+  const { writeFileSync, mkdtempSync } = await import("node:fs");
+  const { createHmac, randomBytes } = await import("node:crypto");
+  const sdir = await mkdtemp(path.join(tmpdir(), "mirror-k-"));
+  try {
+    const reset = async () => { await rm(path.join(sdir, "mirror-state.json"), { force: true }); await rm(path.join(sdir, "mirror.lock"), { force: true }); };
+    const base4 = (store, nodes, extra = {}) => ({ config: cfgRaw, store, now: NOW, log: quiet, dataDir: sdir, serverDir: sdir, seedNodes: [], fetchDoc: docs(nodes), ...extra });
+    const AN = listing("mainnet-anchor", "z", { name: "Our Anchor" });
+    const S = "z".repeat(56) + ".onion";
+    const variants = { upper: "HTTP://" + S.toUpperCase() + "/V2", https: "https://" + S + "/v2", port: "http://" + S + ":80/v2",
+      dot: "http://" + S + "/v2/.", dbl: "http://" + S + "//v2", query: "http://" + S + "/v2?x=1", sub: "http://www." + S + "/v2",
+      frag: "http://" + S + "/v2#a", user: "http://u@" + S + "/v2", dotdot: "http://" + S + "/a/../v2" };
+    for (const [k, u] of Object.entries(variants)) {
+      ok(onionLabel(u) === null, "K2: variant " + k + " is rejected as a pairing URL");
+      await reset();
+      const p = structuredClone(AN.payload); p.pairing.url = u;
+      const twin = { ...signedBy(listing("mainnet-twin", "z", { name: "Twin " + k, paynym: "+twin" + k, payload: p }), rogue), paymentCode: rogue.code };
+      const store = memStore([record(A, { origin: "oracle" })]);
+      await mirrorSync(base4(store, [A, twin], { seedNodes: [AN] }));
+      ok(!store.m.get("mainnet-twin") && !store.m.get("mainnet-anchor"), "K2: a rogue listing of the anchor's Dojo via " + k + " is not added");
+    }
+    ok(onionLabel("http://" + S + "/v2/") === "z".repeat(56), "K2: a trailing slash is accepted");
+    // R6 via a variant: genuine block replayed under a new id with a port
+    await reset();
+    let store = memStore([record(A, { origin: "oracle" }), record(B, { origin: "oracle" })]);
+    const pb = structuredClone(B.payload); pb.pairing.url = pb.pairing.url.replace(".onion", ".onion:80");
+    await mirrorSync(base4(store, [A, B, { ...B, payload: pb, id: "mainnet-b-copy", name: "B Copy", paynym: "+bcopy" }]));
+    ok(!store.m.get("mainnet-b-copy"), "K2: a replay under a new id with a URL variant is not added");
+
+    // K4
+    const prevEnv = process.env.NODE_ENV, prevTest = process.env.MIRROR_TEST; process.env.NODE_ENV = "production"; delete process.env.MIRROR_TEST;
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    const warns = [];
+    let r = await mirrorSync(base4(store, [A, listing("mainnet-new", "q", { name: "New One", paynym: "+newone" })], { log: (...a) => warns.push(a.join(" ")) }));
+    ok(!r.ok && /insecureTor/.test(r.error) && !store.m.get("mainnet-new"), "K4: insecureTor is refused outside test mode");
+    ok(warns.some((l) => /WARNING - insecureTor/.test(l)), "K4: insecureTor logs a loud warning");
+    process.env.NODE_ENV = prevEnv; if (prevTest !== undefined) process.env.MIRROR_TEST = prevTest;
+
+    // K3: TCP control squatter
+    const ck = path.join(sdir, "cookie"); writeFileSync(ck, Buffer.alloc(32, 7), { mode: 0o600 });
+    let seen = "";
+    const squat = net.createServer((s) => s.on("data", (d) => { seen += d.toString(); s.write(/GETINFO/.test(d.toString()) ? "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100\r\n250 OK\r\n" : "250 OK\r\n"); }));
+    await new Promise((res) => squat.listen(0, "127.0.0.1", () => res(null)));
+    let v = await checkTorPath(pc({ onion: ORACLE, paymentCode: operator.code, torControl: { port: (/** @type {net.AddressInfo} */ (squat.address())).port, cookieFile: ck } }));
+    squat.close();
+    ok(v !== null && !/AUTHENTICATE 0707/.test(seen), "K3: a TCP control squatter is refused and never receives the cookie");
+
+    // K3: honest SAFECOOKIE server on TCP is accepted; wrong SOCKS listener refused
+    const cookie = Buffer.alloc(32, 7);
+    const safe = (listeners) => net.createServer((s) => { let cn = null;
+      s.on("data", (d) => { const line = d.toString();
+        if (line.startsWith("AUTHCHALLENGE SAFECOOKIE ")) {
+          cn = Buffer.from(line.trim().split(" ")[2], "hex"); const sn = randomBytes(32);
+          const h = createHmac("sha256", "Tor safe cookie authentication server-to-controller hash").update(Buffer.concat([cookie, cn, sn])).digest("hex");
+          s.write("250 AUTHCHALLENGE SERVERHASH=" + h.toUpperCase() + " SERVERNONCE=" + sn.toString("hex").toUpperCase() + "\r\n");
+        } else if (line.startsWith("AUTHENTICATE")) s.write("250 OK\r\n");
+        else if (line.includes("bootstrap")) s.write("250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100\r\n250 OK\r\n");
+        else if (line.includes("listeners")) s.write("250-net/listeners/socks=" + listeners.map((x) => JSON.stringify(x)).join(" ") + "\r\n250 OK\r\n");
+      }); });
+    for (const [listeners, wantOk] of [[["127.0.0.1:9050"], true], [["unix:/somewhere/else.sock"], false]]) {
+      const srv = safe(listeners);
+      await new Promise((res) => srv.listen(0, "127.0.0.1", () => res(null)));
+      v = await checkTorPath(pc({ onion: ORACLE, paymentCode: operator.code, torControl: { port: (/** @type {net.AddressInfo} */ (srv.address())).port, cookieFile: ck } }), { torCfg: /** @type {any} */ ({ proxyHost: "127.0.0.1", proxyPort: 9050 }) });
+      srv.close();
+      ok((v === null) === wantOk, "K3: SAFECOOKIE server accepted only if it owns the SOCKS listener in use (" + listeners[0] + "): " + v);
+    }
+
+    // residual 1: first run seeds history from the store
+    await reset();
+    store = memStore([record(A, { origin: "oracle" }), record(B, { origin: "oracle" }), record(C, { origin: "oracle" })]);
+    const A2 = listing("mainnet-a", "y");
+    await mirrorSync(base4(store, [A2, B, C]));
+    const st1 = JSON.parse(await readFile(path.join(sdir, "mirror-state.json"), "utf8"));
+    ok(st1.seenBlocks?.["mainnet-a"]?.length === 2, "residual 1: the first run records the block the store already had");
+    ok(st1.added_since_last_run === 0, "residual 2: added_since_last_run is recorded in the private state");
+    await mirrorSync(base4(store, [A, B, C], { now: new Date(NOW.getTime() + DAY) }));
+    ok(store.m.get("mainnet-a").status === "pending" && same2(store.m.get("mainnet-a").payload, A2.payload), "residual 1: returning to the pre-deploy block goes to moderation");
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    const logs = [];
+    await mirrorSync(base4(store, [A, listing("mainnet-new", "q", { name: "New One", paynym: "+newone" })], { log: (...a) => logs.push(a.join(" ")) }));
+    const st2 = JSON.parse(await readFile(path.join(sdir, "mirror-state.json"), "utf8"));
+    ok(logs.some((l) => /AUTO-ADD mainnet-new/.test(l)) && st2.added_since_last_run === 1, "residual 2: every auto-added listing is logged and counted");
   } finally { await rm(sdir, { recursive: true, force: true }); }
 }
 ok(MIRRORED_FIELDS.includes("payload") && MIRRORED_FIELDS.includes("signed"), "the signed payload is always mirrored together with its signature");
