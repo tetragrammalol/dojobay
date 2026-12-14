@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Mirror an upstream Dojo Bay (the "oracle") into this instance, keeping this
-// instance's own listings.
+// Mirror an upstream Dojo Bay (the "oracle") into this instance. The oracle is
+// the primary source: its listings are followed exactly, and listings this
+// instance keeps for itself are only those named in localIds / localCodes.
 //
 //   node scripts/mirror-sync.mjs [--dry-run] [--apply] [--force] [--config <file>]
 //
@@ -18,7 +19,11 @@
 // origin: "oracle" | "local". Listings without a marker are local, except those
 // that arrived from the oracle through bootstrap-import (recognised by their
 // source), or that the config adopts (adoptLegacy / adoptIds). The seed anchor
-// is not a store record and is never touched.
+// is not a store record. While mirroring, a seed node the oracle does not list
+// under its own id is covered by a hidden store record with the same id (a
+// "shadow"), which build-public lets stand in front of the seed, so the page
+// shows the oracle's view only. A shadow is never deleted, so the seed cannot
+// come back later. List the seed id in localIds to keep the anchor instead.
 //
 // Removal is a hide, then a delete: an oracle listing that disappears is set to
 // "rejected" (never published) and stamped mirror.hidden_at; it is deleted
@@ -98,7 +103,8 @@ export function originOf(rec, cfg, oracleNodes = []) {
  * The merge, as a pure function. No I/O, so every rule below is tested directly.
  *   oracleNodes  the nodes of the oracle's dojos.json
  *   records      the store's submissions
- *   seedNodes    the local anchor(s); never touched, and never duplicated
+ *   seedNodes    the local anchor(s); seed.json itself is never written, but unless kept by localIds an
+ *                anchor the oracle does not list under its own id is hidden behind a shadow record
  *   verify(node) -> { ok, error }  the listing's signature check
  * Returns { actions, skipped, abort } where each action is
  *   { type: add|update|restore|hide|delete|adopt|keep, id, fields?, why? }.
@@ -107,7 +113,6 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
   const actions = [], skipped = [];
   const byId = new Map(records.map((r) => [r.id, r]));
   const seedIds = new Set(seedNodes.map((n) => n.id));
-  const seedUrls = new Set(seedNodes.map(pairingKey).filter(Boolean));
   const urlOwner = new Map(records.map((r) => [pairingKey(r), r.id]).filter(([k]) => k));
 
   // 1) which oracle listings can be believed
@@ -124,15 +129,20 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
     valid.set(n.id, n);
   }
 
+  // A seed node kept on purpose (its id is in localIds) still shields its Dojo.
+  const keptSeeds = seedNodes.filter((n) => n && cfg.localIds.includes(n.id));
+  const keptSeedIds = new Set(keptSeeds.map((n) => n.id));
+  const keptSeedUrls = new Set(keptSeeds.map(pairingKey).filter(Boolean));
+
   // 2) apply the oracle's view to oracle-origin records; never touch local ones
   const originOfRec = new Map();
   for (const r of records) originOfRec.set(r.id, originOf(r, cfg, oracleNodes));
   for (const n of valid.values()) {
-    if (seedIds.has(n.id) || seedUrls.has(pairingKey(n))) { skipped.push({ id: n.id, why: "same Dojo as the local anchor" }); continue; }
+    if (keptSeedIds.has(n.id) || keptSeedUrls.has(pairingKey(n))) { skipped.push({ id: n.id, why: "same Dojo as the local anchor (kept by localIds)" }); continue; }
     const rec = byId.get(n.id);
     if (!rec) {
       const dup = urlOwner.get(pairingKey(n));
-      if (dup) { skipped.push({ id: n.id, why: "same Dojo as local listing " + dup }); continue; }
+      if (dup && originOfRec.get(dup).origin === "local") { skipped.push({ id: n.id, why: "same Dojo as local listing " + dup }); continue; }
       actions.push({ type: "add", id: n.id, node: n });
       continue;
     }
@@ -151,23 +161,39 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
   for (const rec of records) {
     const o = originOfRec.get(rec.id);
     if (o.origin !== "oracle" || valid.has(rec.id) || listedButInvalid.has(rec.id)) continue;
-    if (seedIds.has(rec.id)) continue;
     const hiddenAt = rec.mirror?.hidden_at ? Date.parse(rec.mirror.hidden_at) : NaN;
     if (rec.status === "rejected" && !Number.isFinite(hiddenAt)) { skipped.push({ id: rec.id, why: "rejected by a moderator; left alone" }); continue; }
+    // A store record that shares the seed anchor's id stands in front of the seed.
+    // Deleting it would bring the seed back, so once hidden it stays hidden.
+    const coversSeed = seedIds.has(rec.id) && !cfg.localIds.includes(rec.id);
     if (!Number.isFinite(hiddenAt)) actions.push({ type: "hide", id: rec.id, graceDays: cfg.graceDays });
+    else if (coversSeed || rec.mirror?.shadow) actions.push({ type: "keep", id: rec.id, why: "seed anchor stays hidden" });
     else if (now.getTime() - hiddenAt >= graceMs) actions.push({ type: "delete", id: rec.id });
     else actions.push({ type: "keep", id: rec.id, why: "in grace until " + new Date(hiddenAt + graceMs).toISOString().slice(0, 10) });
+  }
+
+  // 3b) the seed anchor: unless kept by localIds, a seed node the oracle does not
+  // list under its own id is covered by a hidden shadow record, so our own
+  // duplicate (or any anchor the oracle does not carry) leaves the page.
+  const shadowSeeds = new Map();
+  for (const sd of seedNodes) {
+    if (!sd || !sd.id || keptSeedIds.has(sd.id) || valid.has(sd.id)) continue;
+    const rec = byId.get(sd.id);
+    if (rec) continue;   // a store record with the seed's id is handled by the removal rules above
+    if (!(sd.paymentCode && typeof sd.signed === "string" && sd.signed)) { skipped.push({ id: sd.id, why: "seed anchor cannot be shadowed (no payment code or signature)" }); continue; }
+    shadowSeeds.set(sd.id, sd);
+    actions.push({ type: "hide", id: sd.id, shadow: true, graceDays: null, why: "seed anchor not listed by the oracle under this id" });
   }
 
   // 4) refuse implausible runs: an empty or truncated oracle must not empty the directory
   let abort = null;
   const mirrored = records.filter((r) => originOfRec.get(r.id).origin === "oracle").length;
-  const hides = actions.filter((a) => a.type === "hide").length;
+  const hides = actions.filter((a) => a.type === "hide" && !a.shadow).length;
   if (!valid.size) abort = "the oracle published no listing that verifies";
   else if (hides > Math.max(2, Math.ceil(mirrored * cfg.maxRemovePct / 100))) {
     abort = "would hide " + hides + " of " + mirrored + " mirrored listings (limit " + cfg.maxRemovePct + "%); use --force if this is intended";
   }
-  return { actions, skipped, abort, local: records.length - mirrored, mirrored };
+  return { actions, skipped, abort, local: records.length - mirrored, mirrored, shadowSeeds: [...shadowSeeds.values()] };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -255,6 +281,7 @@ export async function mirrorSync({
 
     // 4) apply
     const stamp = now.toISOString();
+    const seedIdsForShadow = new Set(seed.map((n) => n && n.id).filter((id) => id && !cfg.localIds.includes(id)));
     for (const a of plan.actions) {
       try {
         const rec = records.find((r) => r.id === a.id);
@@ -274,8 +301,19 @@ export async function mirrorSync({
           await store.putSubmission(next);
         } else if (a.type === "adopt") {
           await store.putSubmission({ ...rec, origin: "oracle" });
+        } else if (a.type === "hide" && a.shadow) {
+          // Cover a seed anchor: a hidden store record with the seed's id stands
+          // in front of the seed in build-public. mirror.shadow marks it as never
+          // to be deleted or pruned, so the seed stays hidden.
+          const sd = (plan.shadowSeeds || []).find((x) => x.id === a.id) || {};
+          const baseRec = rec || { id: sd.id, network: sd.network, name: sd.name || sd.id, paymentCodes: [sd.paymentCode],
+            paynym: sd.paynym ?? null, jurisdiction: sd.jurisdiction ?? null, country: sd.country ?? null, hardware: sd.hardware ?? null,
+            payload: sd.payload, signed: sd.signed, source: "seed-shadow", created_at: stamp };
+          await store.putSubmission({ ...baseRec, origin: "oracle", status: "rejected", updated_at: stamp,
+            mirror: { hidden_at: stamp, shadow: true, reason: "seed anchor replaced by " + cfg.label } });
         } else if (a.type === "hide") {
-          await store.putSubmission({ ...rec, origin: "oracle", status: "rejected", updated_at: stamp, mirror: { hidden_at: stamp, reason: "no longer listed by " + cfg.label } });
+          const shadow = seedIdsForShadow.has(a.id) ? { shadow: true } : {};
+          await store.putSubmission({ ...rec, origin: "oracle", status: "rejected", updated_at: stamp, mirror: { hidden_at: stamp, ...shadow, reason: "no longer listed by " + cfg.label } });
         } else if (a.type === "delete") {
           await store.deleteSubmission(a.id);
         }

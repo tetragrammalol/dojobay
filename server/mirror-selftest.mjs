@@ -6,7 +6,7 @@
 // Run: node server/mirror-selftest.mjs   (exit 0 = all assertions passed)
 import assert from "node:assert";
 import net from "node:net";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BIP47Factory } from "@dojo-tools/bip47";
@@ -14,8 +14,18 @@ import { bitcoinMessageFactory } from "@dojo-tools/bitcoinjs-message";
 import * as bip47utils from "@dojo-tools/bip47/utils";
 import ecc from "@bitcoinerlab/secp256k1";
 import { mnemonicToSeedSync } from "bip39";
-import { planMirror, mirrorSync, parseConfig, originOf, nextRunDelayMs, MIRRORED_FIELDS } from "../scripts/mirror-sync.mjs";
-import { waitForTor, socksReady } from "../scripts/update.mjs";
+// scripts/update.mjs pulls in build-public.ts and so the store, which fixes its
+// directory when first loaded. Point the store and public data at scratch dirs
+// before that happens, so the test never writes into the checkout.
+const { mkdtempSync } = await import("node:fs");
+const { tmpdir: tmpdir0 } = await import("node:os");
+const pathMod = await import("node:path");
+const SCRATCH_STORE = mkdtempSync(pathMod.join(tmpdir0(), "mirror-test-store-"));
+const SCRATCH_DATA = mkdtempSync(pathMod.join(tmpdir0(), "mirror-test-data-"));
+process.env.SERVER_DATA_DIR = SCRATCH_STORE;
+process.env.PUBLIC_DATA_DIR = SCRATCH_DATA;
+const { planMirror, mirrorSync, parseConfig, originOf, nextRunDelayMs, MIRRORED_FIELDS } = await import("../scripts/mirror-sync.mjs");
+const { waitForTor, socksReady } = await import("../scripts/update.mjs");
 import { canonicalPairing, verifySignedPayload } from "./crypto.ts";
 
 const bip47 = BIP47Factory(ecc), msg = bitcoinMessageFactory(ecc), net47 = bip47utils.networks.bitcoin;
@@ -85,16 +95,38 @@ const A = listing("mainnet-a", "a"), B = listing("mainnet-b", "b"), C = listing(
   ok(types(p).join() === "restore:mainnet-b", "a listing the oracle lists again during grace is restored");
 }
 {
-  const seed = [listing("mainnet-anchor", "z")];
   const local = record(C, { origin: "local" });
   const localClash = record(A, { origin: "local", hardware: "mine" });
-  const p = plan({ oracleNodes: [A, listing("mainnet-anchor", "z", { hardware: "oracle says" })], records: [local, localClash], seedNodes: seed });
-  ok(!p.actions.length, "local listings, a same-id local listing and the seed anchor are never modified or removed");
-  ok(p.skipped.some((s) => s.id === "mainnet-a") && p.skipped.some((s) => s.id === "mainnet-anchor"), "the sync says why it skipped them");
+  const p = plan({ oracleNodes: [A], records: [local, localClash] });
+  ok(!p.actions.length, "local listings and a same-id local listing are never modified or removed");
+  ok(p.skipped.some((s) => s.id === "mainnet-a"), "the sync says why it skipped them");
   const unmarked = record(C);                                  // no origin, no source
   ok(!plan({ oracleNodes: [A], records: [unmarked, record(A, { origin: "oracle" })] }).actions.length, "a record with no provenance is local by default and never removed");
   const dup = plan({ oracleNodes: [listing("mainnet-other", "c")], records: [local] });
-  ok(!dup.actions.length && dup.skipped[0].why.includes("same Dojo"), "an oracle listing for a Dojo already listed locally is not duplicated");
+  ok(!dup.actions.length && dup.skipped[0].why.includes("same Dojo"), "an oracle listing for a Dojo already listed by a local record is not duplicated");
+}
+// ---- the seed anchor follows the oracle --------------------------------------
+const ANCHOR = listing("mainnet-anchor", "z", { name: "Our Anchor" });
+const BEACH = listing("mainnet-beach", "z", { name: "Beach" });          // the same Dojo as the anchor, under the oracle's id
+{
+  const p = plan({ oracleNodes: [A, BEACH], records: [record(A, { origin: "oracle" })], seedNodes: [ANCHOR] });
+  ok(types(p).join() === "add:mainnet-beach,hide:mainnet-anchor", "the oracle's listing of the anchor's Dojo is imported and the anchor is hidden");
+  const h = p.actions.find((x) => x.id === "mainnet-anchor");
+  ok(h.shadow === true && p.shadowSeeds[0]?.id === "mainnet-anchor", "the anchor is hidden by a shadow record built from the seed");
+  const again = plan({ oracleNodes: [A, BEACH], records: [record(A, { origin: "oracle" }), record(BEACH, { origin: "oracle" }), record(ANCHOR, { origin: "oracle", status: "rejected", mirror: { hidden_at: NOW.toISOString(), shadow: true } })], seedNodes: [ANCHOR] });
+  ok(types(again).join() === "keep:mainnet-anchor", "a second run leaves the hidden anchor alone");
+  const later = plan({ oracleNodes: [A, BEACH], records: [record(A, { origin: "oracle" }), record(BEACH, { origin: "oracle" }), record(ANCHOR, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString(), shadow: true } })], seedNodes: [ANCHOR], now: new Date(NOW.getTime() + 40 * DAY) });
+  ok(!later.actions.some((x) => x.type === "delete"), "the hidden anchor is never deleted, so the seed cannot come back");
+  const gone = plan({ oracleNodes: [A], records: [record(A, { origin: "oracle" }), record(BEACH, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString() } }),
+    record(ANCHOR, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString(), shadow: true } })], seedNodes: [ANCHOR] });
+  ok(types(gone).join() === "delete:mainnet-beach,keep:mainnet-anchor", "when the oracle drops its listing the anchor stays hidden");
+}
+{
+  const p = plan({ oracleNodes: [A, listing("mainnet-anchor", "z", { hardware: "oracle says" })], records: [record(A, { origin: "oracle" })], seedNodes: [ANCHOR] });
+  ok(types(p).join() === "add:mainnet-anchor" && !p.actions.some((x) => x.shadow), "an oracle listing under the anchor's own id is imported as a store record and needs no shadow");
+  const kept = parseConfig({ ...cfgRaw, localIds: ["mainnet-anchor"] });
+  const q = plan({ oracleNodes: [A, BEACH], records: [record(A, { origin: "oracle" })], seedNodes: [ANCHOR], cfg: kept });
+  ok(!q.actions.length && q.skipped.some((x) => x.id === "mainnet-beach" && /kept by localIds/.test(x.why)), "an anchor named in localIds is kept, and the oracle's duplicate is skipped");
 }
 {
   const bad = { ...B, payload: payloadOf("b", "9.9.9") };      // payload no longer matches its signature
@@ -199,6 +231,62 @@ try {
   setTimeout(() => late.listen(port, "127.0.0.1"), 400);
   ok(await waitForTor({ proxyHost: "127.0.0.1", proxyPort: port }, 3000, 100), "waitForTor waits for a Tor that starts late");
   await new Promise((r) => late.close(r));
+}
+
+// ---- the anchor end to end: real store, real rebuild, unreachable oracle --------
+{
+  const sd = SCRATCH_STORE, pd = SCRATCH_DATA;
+  const { store: realStore } = await import("./store.ts");
+  const { rebuild } = await import("./build-public.ts");
+  const pub = async () => JSON.parse(await readFile(path.join(pd, "dojos.json"), "utf8")).nodes.map((n) => n.id).sort();
+  try {
+    await rm(path.join(sd, "store.json"), { force: true });
+    const seedAnchor = { ...ANCHOR, paymentCode: ANCHOR.paymentCode };
+    await writeFile(path.join(pd, "seed.json"), JSON.stringify({ nodes: [seedAnchor] }));
+    await realStore.putSubmission(/** @type {any} */ (record(A, { origin: "oracle" })));
+    await rebuild();
+    ok((await pub()).join() === "mainnet-a,mainnet-anchor", "before mirroring the seed anchor is published");
+
+    const run = (nodes, extra = {}) => mirrorSync({ config: cfgRaw, store: realStore, now: NOW, log: quiet, dataDir: pd,
+      fetchCodes: async () => [], fetchDoc: docs(nodes), ...extra });
+
+    let r = await run([A, BEACH], { dryRun: true });
+    ok(r.ok && r.counts.add === 1 && r.counts.hide === 1, "dry run plans the oracle's listing and the anchor hide");
+    await rebuild();
+    ok((await pub()).includes("mainnet-anchor"), "dry run leaves the anchor published");
+
+    r = await run([A, BEACH]);
+    ok(r.ok, "apply succeeds");
+    const shadow = await realStore.getSubmission("mainnet-anchor");
+    ok(shadow && shadow.status === "rejected" && (/** @type {any} */ (shadow).mirror)?.shadow === true, "apply writes a hidden shadow record for the anchor");
+    await rebuild();
+    ok((await pub()).join() === "mainnet-a,mainnet-beach", "the page shows the oracle's listing in place of our anchor");
+
+    const snap = JSON.stringify(await realStore.listSubmissions());
+    r = await run([], { fetchDoc: async () => { throw new Error("SOCKS: host unreachable"); } });
+    ok(!r.ok && JSON.stringify(await realStore.listSubmissions()) === snap, "an unreachable oracle changes nothing in the store");
+    await rebuild();
+    ok((await pub()).join() === "mainnet-a,mainnet-beach", "and the published list stays as it was");
+    const st = JSON.parse(await readFile(path.join(pd, "mirror-status.json"), "utf8"));
+    ok(st.ok === false && st.last_success === NOW.toISOString(), "the failed attempt is recorded, the last success kept");
+
+    r = await run([A, BEACH], { now: new Date(NOW.getTime() + 60 * DAY) });
+    ok(await realStore.getSubmission("mainnet-anchor"), "later syncs never delete the shadow");
+    const gone = await realStore.pruneRejected(14, NOW.getTime() + 60 * DAY);
+    ok(!gone.includes("mainnet-anchor") && await realStore.getSubmission("mainnet-anchor"), "the retention sweep never prunes the shadow");
+    await rebuild();
+    ok(!(await pub()).includes("mainnet-anchor"), "so the anchor stays hidden");
+
+    // The oracle lists the anchor's own id: the store record is restored with the oracle's data.
+    r = await run([A, BEACH, listing("mainnet-anchor", "z", { hardware: "oracle says" })], { now: new Date(NOW.getTime() + 61 * DAY) });
+    const back = await realStore.getSubmission("mainnet-anchor");
+    ok(back.status === "approved" && back.hardware === "oracle says" && !back.mirror, "an oracle listing under the anchor's id takes the shadow's place");
+    await rebuild();
+    ok((await pub()).includes("mainnet-anchor"), "and is published from the store");
+  } finally {
+    await rm(SCRATCH_STORE, { recursive: true, force: true });
+    await rm(SCRATCH_DATA, { recursive: true, force: true });
+  }
 }
 ok(MIRRORED_FIELDS.includes("payload") && MIRRORED_FIELDS.includes("signed"), "the signed payload is always mirrored together with its signature");
 console.log("\n" + passed + " assertions passed");

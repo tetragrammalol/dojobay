@@ -258,7 +258,15 @@ export async function rebuild(): Promise<{ nodes: number; approved: number; msg:
   // The cast is safe because toPublicNode reads only fields a seed node has;
   // the owning code is passed as an argument rather than read from the record,
   // which is why a seed node's singular paymentCode needs no reshaping.
-  for (const n of seedNodes) byId.set(n.id, toPublicNode(n as unknown as StoreRecord, n.paymentCode || null));
+  // A store record with a seed node's id takes that id over, whatever its
+  // status: an approved one is published in the seed's place (below), and one
+  // that is not approved (for example the hidden shadow the mirror sync writes
+  // for a seed anchor the upstream does not list) keeps the seed unpublished.
+  const storedIds = new Set((await store.listSubmissions()).map((s) => s.id));
+  for (const n of seedNodes) {
+    if (storedIds.has(n.id)) continue;
+    byId.set(n.id, toPublicNode(n as unknown as StoreRecord, n.paymentCode || null));
+  }
   for (const n of approved) byId.set(n.id, n);
   const nodes = [...byId.values()];
 

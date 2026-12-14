@@ -492,17 +492,23 @@ the TXT record before a badge appears.
 
 ### Mirroring an upstream directory
 
-An instance can follow another Dojo Bay and still keep listings of its own.
+An instance can follow another Dojo Bay, which is then its primary source, and
+still keep listings of its own if it names them.
 Copy \`deploy/mirror.json.example\` to \`server/data/mirror.json\` and fill in the
-upstream's address and its operator's payment code (read it from the upstream's
-\`data/operator.json\` and check it with someone you trust: it is the one value
-the whole mirror rests on). The backend then polls the upstream over Tor about
+upstream's address and its operator's payment code. Read the code yourself from
+the upstream's \`data/operator.json\` over Tor, fetch it again at least once more
+and check that both fetches agree, then pin it: it is the one value the whole
+mirror rests on. The backend then polls the upstream over Tor about
 once a day, at a random time, and reconciles it with the store:
 
 - Every record carries an \`origin\`: \`oracle\` (mirrored exactly) or \`local\`.
   Records without a marker are local, except those imported from the upstream
   with \`bootstrap-import\` or adopted in the config (\`adoptLegacy\`, \`adoptIds\`).
-  The seed anchor and local records are never changed or removed.
+  Local records are never changed or removed. The seed anchor follows the
+  upstream too: unless its id is in \`localIds\`, a seed node the upstream does
+  not list under its own id is covered by a hidden store record with the same
+  id, which is never deleted, so the anchor leaves the page and stays off it.
+  \`data/seed.json\` itself is never rewritten.
 - Nothing is read from the upstream until its \`operator.json\` verifies for its
   onion and names the pinned payment code, and a listing whose signed pairing
   block does not verify is never applied.
@@ -512,6 +518,9 @@ once a day, at a random time, and reconciles it with the store:
   would hide more than \`maxRemovePct\` of the mirrored listings is refused.
 - \`data/mirror-status.json\` records the last attempt and success, and the page
   shows "Mirrors the oracle as of …" (and says when the last sync failed).
+- If the upstream cannot be reached, or its binding does not verify, nothing in
+  the store changes and the instance keeps serving its current list, which its
+  own probe job goes on checking.
 
 \`node scripts/mirror-sync.mjs --dry-run\` prints the plan and writes nothing, and is
 safe while the service runs. \`--apply\` from the command line refuses while

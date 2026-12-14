@@ -182,6 +182,9 @@ export const store = {
     const gone: string[] = [];
     for (const [id, rec] of Object.entries(s.submissions)) {
       if (rec?.status !== "rejected") continue;
+      // A mirror shadow keeps a seed anchor hidden in front of the seed; pruning
+      // it would publish the seed again.
+      if ((rec as { mirror?: { shadow?: boolean } }).mirror?.shadow) continue;
       const stamp = Date.parse(rec.updated_at || rec.created_at || "");
       // A record with no usable timestamp is pruned rather than kept forever.
       if (Number.isFinite(stamp) && stamp > cutoff) continue;

@@ -92,7 +92,8 @@ export interface StoreRecord {
   /** Who owns this listing: "oracle" records are mirrored exactly by scripts/mirror-sync.mjs; anything else (or absent) is local and never touched by it. */
   origin?: "oracle" | "local";
   /** Set by the mirror sync when it hides an oracle listing the oracle dropped: it is deleted after the grace period. */
-  mirror?: { hidden_at?: string; reason?: string };
+  /** shadow: a hidden record that stands in front of a seed anchor; never deleted or pruned. */
+  mirror?: { hidden_at?: string; reason?: string; shadow?: boolean };
 }
 
 /** A verified operator domain, keyed by payment code. */
