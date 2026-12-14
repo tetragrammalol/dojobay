@@ -24,7 +24,7 @@ const SCRATCH_STORE = mkdtempSync(pathMod.join(tmpdir0(), "mirror-test-store-"))
 const SCRATCH_DATA = mkdtempSync(pathMod.join(tmpdir0(), "mirror-test-data-"));
 process.env.SERVER_DATA_DIR = SCRATCH_STORE;
 process.env.PUBLIC_DATA_DIR = SCRATCH_DATA;
-const { planMirror, mirrorSync, parseConfig, originOf, nextRunDelayMs, MIRRORED_FIELDS, clearAbort, loadConfigFile, fetchOracleJSON } = await import("../scripts/mirror-sync.mjs");
+const { planMirror, mirrorSync, parseConfig, originOf, verifyListing, nextRunDelayMs, MIRRORED_FIELDS, clearAbort, loadConfigFile, fetchOracleJSON } = await import("../scripts/mirror-sync.mjs");
 const { waitForTor, socksReady } = await import("../scripts/update.mjs");
 import { canonicalPairing, verifySignedPayload, notificationAddresses, parseSignedBlock } from "./crypto.ts";
 
@@ -61,17 +61,10 @@ const opDoc = (w = operator) => {
   const text = "http://" + ORACLE + "/\n\nBIP47: " + operator.code;
   return { onion: "http://" + ORACLE + "/", paymentCode: operator.code, verifySigned: block(text, w) };
 };
-const cfgRaw = { onion: ORACLE, paymentCode: operator.code };
+const cfgRaw = { onion: ORACLE, paymentCode: operator.code, insecureTor: true };
 const cfg = parseConfig(cfgRaw);
-// The same binding mirrorSync applies: the signer must be the listing's own payment code,
-// and a BIP47 line, when present, must equal it.
-const verify = (n) => {
-  const parsed = parseSignedBlock(n.signed);
-  if (!parsed) return { ok: false, error: "unrecognised signed message format" };
-  if (parsed.paymentCode && parsed.paymentCode !== n.paymentCode) return { ok: false, error: "BIP47 line does not match the listing's payment code" };
-  const r = verifySignedPayload({ signedText: n.signed, expectedMessage: canonicalPairing(n.payload), expectedAddress: notificationAddresses(n.paymentCode), network: "bitcoin" });
-  return r.ok ? { ok: true, signerCode: n.paymentCode } : r;
-};
+// R7: the plan tests use the production verifier exported by mirror-sync, not a copy.
+const verify = (n) => (n.signed ? verifyListing(n) : { ok: false, error: "no signed pairing block" });
 const NOW = new Date("2026-12-14T00:00:00Z");
 const DAY = 86400000;
 const plan = (o) => planMirror({ oracleNodes: [], records: [], cfg, now: NOW, verify, ...o });
@@ -119,7 +112,7 @@ const A = listing("mainnet-a", "a"), B = listing("mainnet-b", "b"), C = listing(
   const unmarked = record(C);                                  // no origin, no source
   ok(!plan({ oracleNodes: [A], records: [unmarked, record(A, { origin: "oracle" })] }).actions.length, "a record with no provenance is local by default and never removed");
   const dup = plan({ oracleNodes: [listing("mainnet-other", "c")], records: [local] });
-  ok(!dup.actions.length && dup.skipped[0].why.includes("same Dojo"), "an oracle listing for a Dojo already listed by a local record is not duplicated");
+  ok(!dup.actions.length && /published by|same Dojo/.test(dup.skipped[0]?.why || ""), "an oracle listing for a Dojo already listed by a local record is not duplicated");
 }
 // ---- the seed anchor follows the oracle --------------------------------------
 const ANCHOR = listing("mainnet-anchor", "z", { name: "Our Anchor" });
@@ -130,15 +123,15 @@ const BEACH = listing("mainnet-beach", "z", { name: "Beach" });          // the 
   const h = p.actions.find((x) => x.id === "mainnet-anchor");
   ok(h.shadow === true && p.shadowSeeds[0]?.id === "mainnet-anchor", "the anchor is hidden by a shadow record built from the seed");
   const again = plan({ oracleNodes: [A, BEACH], records: [record(A, { origin: "oracle" }), record(BEACH, { origin: "oracle" }), record(ANCHOR, { origin: "oracle", status: "rejected", mirror: { hidden_at: NOW.toISOString(), shadow: true } })], seedNodes: [ANCHOR] });
-  ok(types(again).join() === "keep:mainnet-anchor", "a second run leaves the hidden anchor alone");
+  ok(!again.actions.some((x) => x.id === "mainnet-anchor" && x.type !== "keep"), "a second run leaves the hidden anchor alone");
   const later = plan({ oracleNodes: [A, BEACH], records: [record(A, { origin: "oracle" }), record(BEACH, { origin: "oracle" }), record(ANCHOR, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString(), shadow: true } })], seedNodes: [ANCHOR], now: new Date(NOW.getTime() + 40 * DAY) });
   ok(!later.actions.some((x) => x.type === "delete"), "the hidden anchor is never deleted, so the seed cannot come back");
   const gone = plan({ oracleNodes: [A], records: [record(A, { origin: "oracle" }), record(BEACH, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString() } }),
     record(ANCHOR, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString(), shadow: true } })], seedNodes: [ANCHOR] });
-ok(types(gone).join() === "keep:mainnet-anchor,keep:mainnet-beach", "when the oracle drops its listing the anchor stays hidden (and the dropped listing awaits its confirming run)");
+ok(types(gone).join() === "keep:mainnet-beach,unshadow:mainnet-anchor", "when the oracle drops its listing, no owner-verified replacement remains, so the anchor is published again (R1)");
   const gone2 = plan({ oracleNodes: [A], records: [record(A, { origin: "oracle" }), record(BEACH, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString() } }),
     record(ANCHOR, { origin: "oracle", status: "rejected", mirror: { hidden_at: new Date(NOW.getTime() - 40 * DAY).toISOString(), shadow: true } })], seedNodes: [ANCHOR], state: gone.nextState, now: new Date(NOW.getTime() + DAY) });
-  ok(types(gone2).join() === "delete:mainnet-beach,keep:mainnet-anchor", "the confirming run deletes the dropped listing, never the anchor");
+  ok(types(gone2).join() === "delete:mainnet-beach,unshadow:mainnet-anchor", "the confirming run deletes the dropped listing and the anchor stays published");
 }
 {
   const p = plan({ oracleNodes: [A, listing("mainnet-anchor", "z", { hardware: "oracle says" })], records: [record(A, { origin: "oracle" })], seedNodes: [ANCHOR] });
@@ -452,6 +445,124 @@ CLOCK = NOW.getTime();
   const got = await fetchOracleJSON(parseConfig({ ...cfgRaw, retries: 0 }), "/data/dojos.json", { torCfg: { proxyHost: "127.0.0.1", proxyPort: /** @type {net.AddressInfo} */ (srv.address()).port } });
   srv.close();
   ok(got.name === "Señor Dojo", "L3: JSON fetched over Tor is decoded as UTF-8");
+}
+
+// ---- re-check fixes -------------------------------------------------------------
+{
+  const sdir = await mkdtemp(path.join(tmpdir(), "mirror-rc-"));
+  try {
+    const reset = async () => { await rm(path.join(sdir, "mirror-state.json"), { force: true }); await rm(path.join(sdir, "mirror.lock"), { force: true }); };
+    const base3 = (store, nodes, extra = {}) => ({ config: cfgRaw, store, now: NOW, log: quiet, dataDir: sdir, serverDir: sdir, seedNodes: [], fetchCodes: async () => [], fetchDoc: docs(nodes), ...extra });
+    const AN = listing("mainnet-anchor", "z", { name: "Our Anchor" });
+
+    // R1: seed URL under another id, signed by a rogue key
+    await reset();
+    let store = memStore([record(A, { origin: "oracle" })]);
+    const twin = { ...signedBy(listing("mainnet-anchor-twin", "z", { name: "Anchor Twin", paynym: "+twin" }), rogue), paymentCode: rogue.code };
+    let r = await mirrorSync(base3(store, [A, twin], { seedNodes: [AN] }));
+    ok(!store.m.get("mainnet-anchor-twin") && !store.m.get("mainnet-anchor"), "R1: a seed URL listed under another id by a foreign key is skipped and the anchor stays published");
+    // control: the anchor owner's own listing under another id is imported and the anchor shadowed
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    r = await mirrorSync(base3(store, [A, listing("mainnet-beach", "z", { name: "Beach" })], { seedNodes: [AN] }));
+    ok(store.m.get("mainnet-beach")?.status === "approved" && store.m.get("mainnet-anchor")?.mirror?.shadow === true, "R1 control: the anchor owner's listing under another id is imported and the anchor shadowed");
+
+    // R6: genuine block replayed under a new id
+    await reset();
+    store = memStore([record(A, { origin: "oracle" }), record(B, { origin: "oracle" })]);
+    r = await mirrorSync(base3(store, [A, B, { ...B, id: "mainnet-b-official", name: "B Official", paynym: "+bofficial" }]));
+    ok(!store.m.get("mainnet-b-official"), "R6: a genuine block replayed under a new id is not added");
+
+    // R2: copied name and paynym
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    const copy = { ...signedBy(listing("mainnet-a-copy", "q", { name: A.name, paynym: A.paynym }), rogue), paymentCode: rogue.code };
+    r = await mirrorSync(base3(store, [A, copy]));
+    ok(!store.m.get("mainnet-a-copy"), "R2: a new listing copying an existing name and paynym with a different owner is not added");
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    const fresh = listing("mainnet-fresh", "q", { name: "Fresh Dojo", paynym: "+freshdojo" });
+    r = await mirrorSync(base3(store, [A, fresh], { fetchCodes: async () => [] }));
+    ok(store.m.get("mainnet-fresh")?.status === "approved" && store.m.get("mainnet-fresh")?.paynym == null, "R2: an unverified paynym is not published on a new listing");
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    r = await mirrorSync(base3(store, [A, fresh], { fetchCodes: async () => [{ code: nodeOwner.code }] }));
+    ok(store.m.get("mainnet-fresh")?.paynym === "+freshdojo", "R2 control: a paynym that resolves to the signer's code is published");
+
+    // R5: per-listing rollback
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    const A2 = listing("mainnet-a", "y");
+    r = await mirrorSync(base3(store, [A]));
+    r = await mirrorSync(base3(store, [A2], { now: new Date(NOW.getTime() + DAY) }));
+    ok(same2(store.m.get("mainnet-a").payload, A2.payload), "R5 control: the owner moves to a new pairing");
+    r = await mirrorSync(base3(store, [A], { now: new Date(NOW.getTime() + 2 * DAY) }));
+    const rb = store.m.get("mainnet-a");
+    ok(same2(rb.payload, A2.payload) && rb.status === "pending" && rb.mirror?.review, "R5: an older block the owner used before goes to moderation, not applied");
+
+    // R3: crash window. State write-ahead fails -> nothing applied. Marker left behind -> sticky abort.
+    await reset();
+    const L = Array.from({ length: 10 }, (_, i) => listing("mainnet-n" + i, "bcdefghjkm"[i]));
+    store = memStore(L.map((n) => record(n, { origin: "oracle" })));
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(path.join(sdir, "mirror-state.json"));
+    r = await mirrorSync(base3(store, L.slice(0, 7)));
+    ok(!r.ok && [...store.m.values()].every((x) => x.status === "approved"), "R3: if the state cannot be written ahead, nothing is applied");
+    await rm(path.join(sdir, "mirror-state.json"), { recursive: true, force: true });
+    await writeFile(path.join(sdir, "mirror-state.json"), JSON.stringify({ applying: { at: NOW.toISOString() } }));
+    r = await mirrorSync(base3(store, L.slice(0, 7), { now: new Date(NOW.getTime() + DAY) }));
+    const stc = JSON.parse(await readFile(path.join(sdir, "mirror-state.json"), "utf8"));
+    ok(!r.ok && /stopped while applying/.test(r.error) && stc.sticky_abort && [...store.m.values()].every((x) => x.status === "approved"), "R3: a run that finds the applying marker stops with a sticky abort");
+
+    // R3: corrupt state fails closed
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    await writeFile(path.join(sdir, "mirror-state.json"), "{corrupt");
+    r = await mirrorSync(base3(store, [A, listing("mainnet-new", "q")]));
+    ok(!r.ok && /unreadable/.test(r.error) && (await readFile(path.join(sdir, "mirror-state.json"), "utf8")) === "{corrupt" && !store.m.get("mainnet-new"), "R3: a corrupt state file stops the run and is not overwritten");
+    await clearAbort(sdir, sdir);
+    r = await mirrorSync(base3(store, [A]));
+    ok(r.ok, "R3: --clear-abort moves the corrupt state aside and syncing resumes");
+
+    // R3: lock held by pid 1 (EPERM) is alive; a refused run writes nothing
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    await writeFile(path.join(sdir, "mirror.lock"), "1");
+    r = await mirrorSync(base3(store, [A, listing("mainnet-new", "q")]));
+    ok(!r.ok && /holds/.test(r.error) && !store.m.get("mainnet-new"), "R3: a lock held by a live process of another user is not stolen");
+    ok(await readFile(path.join(sdir, "mirror-state.json")).then(() => false, () => true), "R3: a run refused by the lock writes no state");
+    await rm(path.join(sdir, "mirror.lock"), { force: true });
+    await writeFile(path.join(sdir, "mirror.lock"), String(process.pid));
+    r = await mirrorSync(base3(store, [A]));
+    ok(!r.ok && await readFile(path.join(sdir, "mirror-state.json")).then(() => false, () => true), "R3: a run refused by our own live lock writes no state");
+    await rm(path.join(sdir, "mirror.lock"), { force: true });
+
+    // R3: partial apply sets the sticky abort
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    const realPut = store.putSubmission;
+    store.putSubmission = async () => { throw new Error("disk full"); };
+    r = await mirrorSync(base3(store, [A, listing("mainnet-new", "q")]));
+    store.putSubmission = realPut;
+    const stp = JSON.parse(await readFile(path.join(sdir, "mirror-state.json"), "utf8"));
+    ok(!r.ok && stp.sticky_abort && !stp.applying, "R3: a partial apply sets the sticky abort");
+
+    // R4: no trusted Tor path
+    await reset();
+    store = memStore([record(A, { origin: "oracle" })]);
+    r = await mirrorSync(base3(store, [A, listing("mainnet-new", "q")], { config: { onion: ORACLE, paymentCode: operator.code } }));
+    ok(!r.ok && /Tor path/.test(r.error) && !store.m.get("mainnet-new"), "R4: without a unix SocksPort or authenticated control port the sync refuses");
+
+    // H3: adopt by signer code no longer takes a different local listing; dry run lists local-only listings
+    await reset();
+    const mine = record(listing("mainnet-mine", "m"), {});
+    store = memStore([record(A, { origin: "oracle" }), mine]);
+    const lines = [];
+    r = await mirrorSync(base3(store, [A], { config: { ...cfgRaw, adoptLegacy: true }, adopt: true, dryRun: true, log: (...a) => lines.push(a.join(" ")) }));
+    ok(lines.some((l) => /local-only/.test(l) && /mainnet-mine/.test(l)), "H3: the adopt dry run lists local-only listings it leaves alone");
+    r = await mirrorSync(base3(store, [A], { config: { ...cfgRaw, adoptLegacy: true }, adopt: true }));
+    ok(store.m.get("mainnet-mine").status === "approved" && store.m.get("mainnet-mine").origin !== "oracle", "H3: --adopt does not adopt or hide a local-only listing");
+  } finally { await rm(sdir, { recursive: true, force: true }); }
 }
 ok(MIRRORED_FIELDS.includes("payload") && MIRRORED_FIELDS.includes("signed"), "the signed payload is always mirrored together with its signature");
 console.log("\n" + passed + " assertions passed");

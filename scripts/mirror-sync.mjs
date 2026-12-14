@@ -42,7 +42,8 @@
 // --apply from the command line refuses while dojobay-server.service is up,
 // because store.ts holds the store in memory as a single writer. The backend
 // and the command line also share a lock file.
-import { readFile, writeFile, rename, mkdir, open, stat, unlink } from "node:fs/promises";
+import { readFile, writeFile, rename, mkdir, open, stat, unlink, utimes } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import net from "node:net";
 import path from "node:path";
@@ -95,6 +96,9 @@ export function parseConfig(raw) {
     maxSnapshotAgeDays: clamp(c.maxSnapshotAgeDays ?? 7, 1, 60, 7),
     torSocksPath: typeof c.torSocksPath === "string" && c.torSocksPath.startsWith("/") ? c.torSocksPath : (process.env.MIRROR_TOR_SOCKS || null),
     torControl: c.torControl && typeof c.torControl === "object" ? c.torControl : null,
+    // Tests and local rehearsals only. Production must use a unix SocksPort or an authenticated control-port check.
+    insecureTor: c.insecureTor === true,
+    paynymLookup: c.paynymLookup !== false,
   };
 }
 
@@ -113,11 +117,10 @@ export function originOf(rec, cfg, validNodes = [], { adopt = false } = {}) {
       && rec.source.slice("bootstrap-import:".length).includes(cfg.onion)) return { origin: "oracle", inferred: true };
   if (!adopt) return { origin: "local", inferred: false };
   if (cfg.adoptIds.includes(rec.id)) return { origin: "oracle", inferred: true };
-  if (cfg.adoptLegacy) {
-    const codes = new Set(rec.paymentCodes || []);
-    const hit = validNodes.some((n) => n.id === rec.id || (n.signerCode && codes.has(n.signerCode)));
-    if (hit) return { origin: "oracle", inferred: true };
-  }
+  // Only by exact id. Adopting by signer code would also take a different
+  // local-only listing of the same owner, which the oracle may not list and
+  // which would then be hidden (H3 note).
+  if (cfg.adoptLegacy && validNodes.some((n) => n.id === rec.id)) return { origin: "oracle", inferred: true };
   return { origin: "local", inferred: false };
 }
 
@@ -156,7 +159,31 @@ const cleanMeta = (n) => ({
  * Returns { actions, skipped, abort, state }.
  */
 let notifyAddrs = (/** @type {string} */ _code) => /** @type {string[]} */ ([]);
-export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = new Date(), verify, adopt = false, state = /** @type {any} */ ({}) }) {
+const cryptoMod = await import("../server/crypto.ts");
+const crypto = async () => cryptoMod;
+/**
+ * The production listing verifier (C1). The signature must come from the
+ * notification address of the listing's own paymentCode, and a BIP47 line,
+ * when present, must equal that code. mirrorSync and the tests use this one.
+ */
+export function verifyListing(n) {
+  const { verifySignedPayload, canonicalPairing, notificationAddresses, parseSignedBlock } = cryptoMod;
+  if (!n.signed) return { ok: false, error: "no signed pairing block" };
+  const parsed = parseSignedBlock(n.signed);
+  if (!parsed) return { ok: false, error: "unrecognised signed message format" };
+  if (parsed.paymentCode && parsed.paymentCode !== n.paymentCode) return { ok: false, error: "BIP47 line does not match the listing's payment code" };
+  const r = verifySignedPayload({
+    signedText: n.signed, expectedMessage: canonicalPairing(n.payload),
+    expectedAddress: notificationAddresses(n.paymentCode),
+    network: n.network === "testnet" ? "testnet" : "bitcoin",
+  });
+  return r.ok ? { ok: true, signerCode: parsed.paymentCode || n.paymentCode, address: parsed.address } : { ok: false, error: r.error };
+}
+const slugify = (name) => String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+const blockHash = (signed) => createHash("sha256").update(String(signed || "")).digest("hex");
+const nymKey = (v) => (typeof v === "string" && v.trim() ? v.trim().replace(/^\+/, "").toLowerCase() : null);
+export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = new Date(), verify, adopt = false, state = /** @type {any} */ ({}),
+  verifiedNyms = null }) {
   const actions = [], skipped = [];
   const byId = new Map(records.map((r) => [r.id, r]));
   const seedIds = new Set(seedNodes.filter(Boolean).map((n) => n.id));
@@ -180,12 +207,26 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
     if (!v.ok) { listedButInvalid.add(n.id); skipped.push({ id: n.id, why: "signature rejected: " + v.error }); continue; }
     valid.set(n.id, { ...n, signerCode: v.signerCode || n.paymentCode, signerAddress: v.address || null });
   }
-  // A signed block transplanted from another listing: the same pairing URL under a different id.
+  // R1: an oracle listing that carries a seed anchor's pairing URL must be signed
+  // by that anchor's own payment code (the same PayNym, possibly a code variant).
+  const seeds = seedNodes.filter(Boolean);
+  const seedForUrl = new Map(/** @type {[string, any][]} */ (seeds.map((sd) => [pairingKey(sd), sd]).filter(([k]) => k)));
+  const signedBySeed = (n, sd) => !!sd.paymentCode && (n.signerCode === sd.paymentCode
+    || !!(n.signerAddress && notifyAddrs(sd.paymentCode).includes(n.signerAddress)));
+  for (const n of [...valid.values()]) {
+    const sd = seedForUrl.get(pairingKey(n));
+    if (sd && !signedBySeed(n, sd)) {
+      valid.delete(n.id); listedButInvalid.add(n.id);
+      skipped.push({ id: n.id, why: "carries the seed anchor's pairing but is not signed by the anchor's payment code" });
+    }
+  }
+  // R6: pairing URLs published by more than one oracle id are replays or duplicates.
   const oracleUrlIds = new Map();
   for (const n of valid.values()) oracleUrlIds.set(pairingKey(n), [...(oracleUrlIds.get(pairingKey(n)) || []), n.id]);
 
   // 2) apply the oracle's view to oracle-origin records; never touch local ones
   const originOfRec = new Map();
+  const localKept = [];
   const validList = [...valid.values()];
   for (const r of records) originOfRec.set(r.id, originOf(r, cfg, validList, { adopt }));
   // The established owner: the signing code if the block names it, otherwise
@@ -200,13 +241,43 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
   for (const n of valid.values()) {
     const rec = byId.get(n.id);
     if (!rec) {
-      if (seedUrls.has(pairingKey(n)) && keptSeedIds.size) { skipped.push({ id: n.id, why: "same Dojo as the local anchor (kept by localIds)" }); continue; }
-      const dup = (pairOwner.get(pairingKey(n)) || []).find((id) => id !== n.id);
-      if (dup && originOfRec.get(dup)?.origin === "local") { skipped.push({ id: n.id, why: "same Dojo as local listing " + dup }); continue; }
-      actions.push({ type: "add", id: n.id, node: n });
+      const key = pairingKey(n);
+      if (seedUrls.has(key) && keptSeedIds.size) { skipped.push({ id: n.id, why: "same Dojo as the local anchor (kept by localIds)" }); continue; }
+      // R6: the same pairing already published by another store record (a seed
+      // shadow of the same anchor excepted), or by another oracle id.
+      const dup = (pairOwner.get(key) || []).find((id) => id !== n.id && !(byId.get(id)?.mirror?.shadow && seedForUrl.has(key)));
+      if (dup) { skipped.push({ id: n.id, why: "pairing already published by " + dup + "; possible replay under a new id" }); continue; }
+      const twins = (oracleUrlIds.get(key) || []).filter((id) => id !== n.id);
+      if (twins.length) { skipped.push({ id: n.id, why: "pairing also listed upstream under " + twins.join(", ") + "; possible replay under a new id" }); continue; }
+      // R2: a new listing may not reuse the name, id slug or paynym of an existing
+      // listing or seed that belongs to a different owner.
+      const ownsIt = (codes, addrs) => (codes || []).includes(n.signerCode) || !!(n.signerAddress && (codes || []).some((c) => notifyAddrs(c).includes(n.signerAddress)));
+      const slug = slugify(n.name), nym = nymKey(n.paynym);
+      let clash = null;
+      for (const r of records) {
+        if (r.mirror?.shadow) continue;
+        const nameHit = r.network === n.network && ((slug && slugify(r.name) === slug) || r.id === n.network + "-" + slug || slugify(r.id.replace(/^(mainnet|testnet)-/, "")) === slug);
+        const nymHit = nym && nymKey(r.paynym) === nym;
+        if ((nameHit || nymHit) && !ownsIt(r.paymentCodes)) { clash = r.id; break; }
+      }
+      if (!clash) for (const sd of seeds) {
+        const nameHit = sd.network === n.network && ((slug && slugify(sd.name) === slug) || sd.id === n.network + "-" + slug);
+        const nymHit = nym && nymKey(sd.paynym) === nym;
+        if ((nameHit || nymHit) && !signedBySeed(n, sd) && !ownsIt([sd.paymentCode].filter(Boolean))) { clash = sd.id; break; }
+      }
+      if (!clash) for (const m of valid.values()) {
+        if (m.id === n.id || m.signerCode === n.signerCode) continue;
+        if ((slug && slugify(m.name) === slug && m.network === n.network) || (nym && nymKey(m.paynym) === nym)) { clash = m.id; break; }
+      }
+      if (clash) { skipped.push({ id: n.id, why: "name or paynym already used by " + clash + ", which has a different owner" }); continue; }
+      // R2: publish a paynym only when it was resolved to the signer's code.
+      let node = n;
+      if (nym && !(verifiedNyms && verifiedNyms.has(n.id))) node = { ...n, paynym: null };
+      actions.push({ type: "add", id: n.id, node });
       continue;
     }
     const o = originOfRec.get(rec.id);
+    if (rec.mirror?.shadow) continue;   // shadows are decided in 3b
     if (o.origin === "local") { skipped.push({ id: n.id, why: "local listing with the same id; left alone" }); continue; }
     if (rec.mirror?.shadow) { skipped.push({ id: n.id, why: "seed anchor shadow; never restored from the oracle" }); continue; }
     const hiddenByUs = rec.status === "rejected" && rec.mirror?.hidden_at;
@@ -220,6 +291,12 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
     if (dup && !same(rec.payload, n.payload)) { skipped.push({ id: n.id, why: "pairing already belongs to " + dup + "; possible transplanted block" }); continue; }
     const changed = MIRRORED_FIELDS.filter((f) => !same(rec[f], f === "country" && typeof n.country === "string" ? n.country.toUpperCase() : (n[f] ?? null)));
     const pairingChanged = !same(rec.payload, n.payload) || !same(rec.signed, n.signed);
+    // R5: a block this listing used before and then replaced is never brought back automatically.
+    if (pairingChanged && (state.seenBlocks?.[n.id] || []).includes(blockHash(n.signed)) && blockHash(n.signed) !== blockHash(rec.signed)) {
+      if (rec.status === "pending" && rec.mirror?.review) skipped.push({ id: n.id, why: "waiting for moderation (owner change); left alone" });
+      else actions.push({ type: "review", id: n.id, why: "pairing block was used by this listing before and replaced; possible rollback, sent to moderation" });
+      continue;
+    }
     if (hiddenByUs) actions.push({ type: "restore", id: n.id, node: n, fields: changed, pairingChanged });
     else if (changed.length || rec.status !== "approved") actions.push({ type: "update", id: n.id, node: n, fields: changed, pairingChanged, approve: rec.status !== "approved" });
     else if (o.inferred) actions.push({ type: "adopt", id: n.id });
@@ -231,10 +308,16 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
   const nextConfirm = {};
   for (const rec of records) {
     const o = originOfRec.get(rec.id);
-    if (o.origin !== "oracle" || valid.has(rec.id) || listedButInvalid.has(rec.id)) continue;
+    if (rec.mirror?.shadow) continue;   // shadows are decided in 3b
+    if (o.origin === "local") {
+      if (adopt && !valid.has(rec.id) && rec.status === "approved" && !seedIds.has(rec.id)) localKept.push(rec.id);
+      continue;
+    }
+    if (valid.has(rec.id) || listedButInvalid.has(rec.id)) continue;
     const hiddenAt = rec.mirror?.hidden_at ? Date.parse(rec.mirror.hidden_at) : NaN;
     if (rec.status === "rejected" && !Number.isFinite(hiddenAt)) { skipped.push({ id: rec.id, why: "rejected by a moderator; left alone" }); continue; }
-    if (rec.mirror?.shadow || (seedIds.has(rec.id) && !cfg.localIds.includes(rec.id))) {
+    if (rec.mirror?.shadow) continue;   // shadows are decided in 3b
+    if (seedIds.has(rec.id) && !cfg.localIds.includes(rec.id)) {
       if (!Number.isFinite(hiddenAt)) actions.push({ type: "hide", id: rec.id, graceDays: cfg.graceDays });
       else actions.push({ type: "keep", id: rec.id, why: "seed anchor stays hidden" });
       continue;
@@ -256,7 +339,13 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
   for (const sd of seedNodes) {
     if (!sd || !sd.id || keptSeedIds.has(sd.id)) continue;
     const rec = byId.get(sd.id);
-    if (rec) continue;
+    // R1: only step aside for a listing signed by the anchor's own code.
+    const replacement = [...valid.values()].some((n) => pairingKey(n) === pairingKey(sd) && signedBySeed(n, sd));
+    if (rec) {
+      if (rec.mirror?.shadow && rec.status === "rejected" && !replacement) actions.push({ type: "unshadow", id: sd.id, why: "no listing signed by the anchor's code replaces it; anchor published again" });
+      continue;
+    }
+    if (!replacement) { skipped.push({ id: sd.id, why: "seed anchor kept: the oracle lists no replacement signed by the anchor's code" }); continue; }
     if (!(sd.paymentCode && typeof sd.signed === "string" && sd.signed)) { skipped.push({ id: sd.id, why: "seed anchor cannot be shadowed (no payment code or signature)" }); continue; }
     shadowSeeds.set(sd.id, sd);
     actions.push({ type: "hide", id: sd.id, shadow: true, graceDays: null, why: "seed anchor not listed by the oracle under this id" });
@@ -303,7 +392,7 @@ export function planMirror({ oracleNodes, records, seedNodes = [], cfg, now = ne
     else if (a.type === "review") events.push({ at, kind: "review", id: a.id });
   }
   const nextState = { window: { ...win, events }, deleteConfirm: nextConfirm };
-  return { actions, skipped, abort, local: records.length - mirroredRecs.length, mirrored: mirroredRecs.length, shadowSeeds: [...shadowSeeds.values()],
+  return { actions, skipped, abort, localKept, local: records.length - mirroredRecs.length, mirrored: mirroredRecs.length, shadowSeeds: [...shadowSeeds.values()],
     nextState, tally: { adds, pairing, hides, deletes, reviews } };
 }
 
@@ -316,9 +405,21 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  *   torControl:   { port|socket, cookieFile|password } ask Tor's control port for bootstrap-phase=100
  * Returns null when fine, or a reason to refuse the run.
  */
+/** R4: the scheduled sync refuses unless a unix SocksPort or an authenticated control-port check is configured. */
+export function torPathConfigured(cfg) {
+  if (cfg.insecureTor) return null;
+  if (cfg.torSocksPath) return null;
+  const tc = cfg.torControl;
+  if (tc && (tc.cookieFile || tc.password)) return null;
+  return "no trusted Tor path configured: set torSocksPath (a unix SocksPort) or torControl with cookieFile or password; see CATCHUP.md";
+}
+
 export async function checkTorPath(cfg, { torCfg = probeCfg() } = {}) {
+  const missing = torPathConfigured(cfg);
+  if (missing) return missing;
   const tc = cfg.torControl;
   if (!tc) return null;
+  if (!tc.cookieFile && !tc.password && !cfg.insecureTor) return "torControl needs cookieFile or password (an unauthenticated control port proves nothing)";
   return await new Promise((resolve) => {
     const s = tc.socket ? net.connect(tc.socket) : net.connect(+tc.port || 9051, tc.host || "127.0.0.1");
     let buf = "", stage = 0, auth = "";
@@ -383,7 +484,9 @@ async function writeJSONAtomic(file, obj, mode = 0o600) {
   const h = await open(tmp, "w", mode);
   try { await h.writeFile(JSON.stringify(obj, null, 2) + "\n"); await h.sync(); } finally { await h.close(); }
   await rename(tmp, file);
-  try { const d = await open(path.dirname(file), "r"); try { await d.sync(); } finally { await d.close(); } } catch { /* best effort */ }
+  // A directory fsync failure is an error, as in store.ts: the rename may not be durable.
+  const d = await open(path.dirname(file), "r");
+  try { await d.sync(); } finally { await d.close(); }
 }
 /** Read JSON. Missing file -> fallback; unreadable or malformed -> throws (never silently "absent"). */
 const readJSONStrict = async (p, fb) => {
@@ -394,19 +497,29 @@ const readJSONStrict = async (p, fb) => {
   catch { throw Object.assign(new Error(path.basename(p) + " is not valid JSON"), { code: "EBADJSON" }); }
 };
 
-/** Cross-process lock shared by the backend and the command line. */
+/** Cross-process lock shared by the backend and the command line. A live holder is
+ * never displaced, however old the lock: EPERM means the pid exists but belongs to
+ * another user (for example a root CLI run against the service user). */
 async function acquireLock(dir) {
   await mkdir(dir, { recursive: true });
   const file = path.join(dir, LOCK_FILE);
   for (let i = 0; i < 2; i++) {
-    try { const h = await open(file, "wx", 0o600); await h.writeFile(String(process.pid)); await h.close(); return async () => { await unlink(file).catch(() => {}); }; }
-    catch (e) {
+    try {
+      const h = await open(file, "wx", 0o600);
+      await h.writeFile(String(process.pid));
+      await h.close();
+      const beat = setInterval(() => { const t = new Date(); utimes(file, t, t).catch(() => {}); }, 60000);
+      beat.unref?.();
+      return async () => { clearInterval(beat); await unlink(file).catch((e) => { if (e.code !== "ENOENT") console.error("mirror: could not remove lock: " + e.message); }); };
+    } catch (e) {
       if (e.code !== "EEXIST") throw e;
       const pid = +(await readFile(file, "utf8").catch(() => "0"));
       let alive = false;
-      try { if (pid > 0) { process.kill(pid, 0); alive = true; } } catch { alive = false; }
-      const age = Date.now() - (await stat(file).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs;
-      if (alive && age < 3600000) throw new Error("another mirror sync holds " + LOCK_FILE);
+      if (pid > 0) {
+        try { process.kill(pid, 0); alive = true; }
+        catch (err) { alive = err.code === "EPERM"; }
+      }
+      if (alive) throw new Error("another mirror sync holds " + LOCK_FILE + " (pid " + pid + ")");
       await unlink(file).catch(() => {});
     }
   }
@@ -425,45 +538,65 @@ const publicStatus = (s) => ({ ok: s.ok !== false, last_success: s.last_success 
  */
 export async function mirrorSync({
   config, dryRun = false, adopt = false, log = console.error, now = new Date(),
-  fetchDoc, store, seedNodes, dataDir = DATA_DIR(), serverDir = SERVER_DIR(), checkTor = null,
+  fetchDoc, fetchCodes, store, seedNodes, dataDir = DATA_DIR(), serverDir = SERVER_DIR(), checkTor = null,
 } = {}) {
   const cfg = parseConfig(config);
-  const { verifySignedPayload, canonicalPairing, verifyOperatorDoc, notificationAddresses, parseSignedBlock } = await import("../server/crypto.ts");
+  const { verifyOperatorDoc, notificationAddresses } = await crypto();
   store = store || (await import("../server/store.ts")).store;
-  const usingRealFetch = !fetchDoc;
   fetchDoc = fetchDoc || ((p) => fetchOracleJSON(cfg, p, { log }));
   const statusPath = path.join(dataDir, STATUS_FILE);
   const statePath = path.join(serverDir, STATE_FILE);
   let release = null;
-  let prevState = {};
+  let locked = false;       // state is read and written only while this is true
+  let stateBroken = false;  // corrupt state is never overwritten by a failure record
+  let prevState = /** @type {any} */ ({});
   const writeStatus = async (st) => {
+    if (!locked) throw new Error("refusing to write mirror state without the lock");
+    if (stateBroken) throw new Error("refusing to overwrite an unreadable mirror state file");
     await writeJSONAtomic(statePath, st);
     await writeJSONAtomic(statusPath, publicStatus(st), 0o644);
   };
-  try {
-    prevState = (await readJSONStrict(statePath, null)) || {};
-    if (!prevState.source_generated_at) {
-      // upgrade from the earlier public status, which carried the private fields
-      const old = await readJSONStrict(statusPath, {});
-      if (old.source_generated_at) prevState.source_generated_at = old.source_generated_at;
-      if (old.last_success && !prevState.last_success) prevState.last_success = old.last_success;
-      if (old.last_attempt && !prevState.last_attempt) prevState.last_attempt = old.last_attempt;
-    }
-  } catch (e) { log("mirror: state unreadable: " + e.message); }
-  const base = { enabled: true, label: cfg.label, last_attempt: now.toISOString(), last_success: prevState.last_success || null,
-    source_generated_at: prevState.source_generated_at || null, window: prevState.window, deleteConfirm: prevState.deleteConfirm,
-    sticky_abort: prevState.sticky_abort || null };
+  let base = { enabled: true, label: cfg.label, last_attempt: now.toISOString() };
   const fail = async (message, { sticky = false } = {}) => {
     log("mirror: FAILED - " + message);
-    if (!dryRun) await writeStatus({ ...base, ok: false, error: message, counts: prevState.counts || null,
+    if (!dryRun && locked && !stateBroken) await writeStatus({ ...base, ok: false, error: message, counts: prevState.counts || null,
       sticky_abort: sticky ? { at: now.toISOString(), reason: message } : base.sticky_abort }).catch((e) => log("mirror: could not write status: " + e.message));
     return { ok: false, dryRun, plan: null, counts: null, error: message };
   };
   try {
-    if (!dryRun) release = await acquireLock(serverDir);
+    // The lock comes first. A run that cannot take it writes nothing at all.
+    if (!dryRun) {
+      try { release = await acquireLock(serverDir); locked = true; }
+      catch (e) { log("mirror: FAILED - " + e.message); return { ok: false, dryRun, plan: null, counts: null, error: e.message }; }
+    }
+    let stateError = null;
+    try {
+      prevState = (await readJSONStrict(statePath, null)) || {};
+      if (!prevState || typeof prevState !== "object" || Array.isArray(prevState)) throw new Error(STATE_FILE + " is not an object");
+      if (!prevState.source_generated_at) {
+        // upgrade from the earlier public status, which carried the private fields
+        const old = /** @type {any} */ (await readJSONStrict(statusPath, {}));
+        if (old && old.source_generated_at) prevState.source_generated_at = old.source_generated_at;
+        if (old && old.last_success && !prevState.last_success) prevState.last_success = old.last_success;
+        if (old && old.last_attempt && !prevState.last_attempt) prevState.last_attempt = old.last_attempt;
+      }
+    } catch (e) { stateError = e.message; prevState = {}; }
+    base = { ...base, last_success: prevState.last_success || null,
+      source_generated_at: prevState.source_generated_at || null, window: prevState.window, deleteConfirm: prevState.deleteConfirm,
+      seenBlocks: prevState.seenBlocks, sticky_abort: prevState.sticky_abort || null };
+    if (stateError) {
+      // Fail closed: a lost state file would silently clear the sticky abort, the cap window and the rollback history.
+      stateBroken = true;
+      log("mirror: FAILED - mirror state unreadable (" + stateError + "); mirroring stays stopped until the state file is repaired and --clear-abort is run");
+      if (!dryRun) await writeJSONAtomic(statusPath, publicStatus({ ok: false }), 0o644).catch((e) => log("mirror: could not write status: " + e.message));
+      return { ok: false, dryRun, plan: null, counts: null, error: "mirror state unreadable (" + stateError + ")" };
+    }
+    if (prevState.applying && !dryRun) {
+      return await fail("a previous run stopped while applying changes (" + (prevState.applying.at || "?") + "); check the store, then clear with --clear-abort", { sticky: true });
+    }
     if (prevState.sticky_abort && !dryRun) return await fail("mirroring is stopped by a previous abort (" + prevState.sticky_abort.reason + "); clear it with --clear-abort after review");
-    if (usingRealFetch || checkTor) {
-      const torProblem = await (checkTor ? checkTor(cfg) : checkTorPath(cfg));
+    {
+      const torProblem = checkTor ? await checkTor(cfg) : await checkTorPath(cfg);
       if (torProblem) return await fail("Tor path check failed: " + torProblem);
     }
     // clock jump: more than a day past the expected next attempt means the clock moved; do not delete in this run
@@ -488,40 +621,61 @@ export async function mirrorSync({
     const seed = seedNodes || (await readJSONStrict(path.join(dataDir, "seed.json"), { nodes: [] })).nodes || [];
     const records = await store.listSubmissions();
     const snapshot = JSON.stringify(records);
-    // C1: bind the signature to the listing's own payment code.
-    const verify = (n) => {
-      const parsed = parseSignedBlock(n.signed);
-      if (!parsed) return { ok: false, error: "unrecognised signed message format" };
-      // Some genuine blocks carry no BIP47 line. They are still bound, because
-      // the signature must come from the notification address of the listing's
-      // own paymentCode (expectedAddress below). A line that is present must
-      // equal that code.
-      if (parsed.paymentCode && parsed.paymentCode !== n.paymentCode) return { ok: false, error: "BIP47 line does not match the listing's payment code" };
-      const r = verifySignedPayload({
-        signedText: n.signed, expectedMessage: canonicalPairing(n.payload),
-        expectedAddress: notificationAddresses(n.paymentCode),
-        network: n.network === "testnet" ? "testnet" : "bitcoin",
-      });
-      return r.ok ? { ok: true, signerCode: parsed.paymentCode || n.paymentCode, address: parsed.address } : { ok: false, error: r.error };
-    };
-    ({ notificationAddresses: notifyAddrs } = await import("../server/crypto.ts"));
+    ({ notificationAddresses: notifyAddrs } = await crypto());
+
+    // R2: a paynym is published only if it resolves to a code list holding the signer's code.
+    const verifiedNyms = new Set();
+    const nymCodes = fetchCodes || (cfg.paynymLookup ? (await import("../server/paynym.mjs")).fetchNymCodes : null);
+    if (nymCodes) {
+      const ids = new Set(records.map((r) => r.id));
+      for (const n of dojos.nodes) {
+        if (!n || typeof n !== "object" || ids.has(n.id) || !nymKey(n.paynym) || typeof n.signed !== "string") continue;
+        const vr = verifyListing(n);
+        if (!vr.ok) continue;
+        const codes = await Promise.resolve(nymCodes(n.paynym)).catch(() => []);
+        const list = (Array.isArray(codes) ? codes : []).map((c) => (typeof c === "string" ? c : c && c.code)).filter(Boolean);
+        const addr = vr.address;
+        if (list.some((c) => c === vr.signerCode || c === n.paymentCode || (addr && notifyAddrs(c).includes(addr)))) verifiedNyms.add(n.id);
+      }
+    }
+
     // 3) plan
-    const plan = planMirror({ oracleNodes: dojos.nodes, records, seedNodes: seed, cfg, now, adopt,
-      state: { window: prevState.window, deleteConfirm: prevState.deleteConfirm },
-      verify: (n) => (n.signed ? verify(n) : { ok: false, error: "no signed pairing block" }) });
+    const checkedNodes = [];
+    for (const n of dojos.nodes) checkedNodes.push(n && typeof n === "object" ? { ...n, _verified: verifyListing(n) } : n);
+    const plan = planMirror({ oracleNodes: checkedNodes, records, seedNodes: seed, cfg, now, adopt, verifiedNyms,
+      state: { window: prevState.window, deleteConfirm: prevState.deleteConfirm, seenBlocks: prevState.seenBlocks },
+      verify: (n) => n._verified });
     if (clockJump) for (const a of plan.actions) if (a.type === "delete") { a.type = "keep"; a.why = "deletion held back after a clock jump"; }
-    const counts = { add: 0, update: 0, restore: 0, hide: 0, delete: 0, adopt: 0, keep: 0, review: 0, rejected: plan.skipped.filter((s) => /signature|no signed|BIP47|payment code/.test(s.why)).length, skipped: plan.skipped.length };
-    for (const a of plan.actions) counts[a.type]++;
-    log("mirror plan (" + (dryRun ? "dry run" : "apply") + "): " + plan.mirrored + " mirrored, " + plan.local + " local listing(s) untouched");
+    const counts = { add: 0, update: 0, restore: 0, hide: 0, delete: 0, adopt: 0, keep: 0, review: 0, unshadow: 0, rejected: plan.skipped.filter((s) => /signature|no signed|BIP47|payment code/.test(s.why)).length, skipped: plan.skipped.length };
+    for (const a of plan.actions) counts[a.type] = (counts[a.type] || 0) + 1;
+    log("mirror plan (" + (dryRun ? "dry run" : "apply") + (adopt ? ", adopt" : "") + "): " + plan.mirrored + " mirrored, " + plan.local + " local listing(s) untouched");
     for (const a of plan.actions) log("  " + a.type.padEnd(7) + " " + a.id + (a.fields?.length ? "  [" + a.fields.join(",") + "]" : "") + (a.why ? "  " + a.why : ""));
     for (const s of plan.skipped) log("  skip    " + s.id + "  " + s.why);
+    if (adopt) {
+      const kept = plan.localKept || [];
+      log("  adopt: " + kept.length + " local-only listing(s) the oracle does not list stay local and published" + (kept.length ? ": " + kept.join(", ") : ""));
+    }
     if (plan.abort) return await fail("refusing to apply: " + plan.abort, { sticky: true });
     if (dryRun) { log("dry run: nothing written."); return { ok: true, dryRun, plan, counts }; }
 
-    // 4) apply: build the new records in memory, then write. Re-read first so a concurrent owner edit is not lost.
+    // 4) apply. Write ahead first: the window, the cap events, the rollback history
+    // and an "applying" marker are persisted before the first store write, so a crash
+    // mid-apply is seen by the next run, which stops with a sticky abort.
     const stamp = now.toISOString();
     const fresh = await store.listSubmissions();
     if (JSON.stringify(fresh) !== snapshot) return await fail("the store changed while the sync was planning; nothing applied");
+    const seenBlocks = { ...(prevState.seenBlocks || {}) };
+    const remember = (id, signed) => {
+      if (typeof signed !== "string" || !signed) return;
+      const h = blockHash(signed);
+      const arr = seenBlocks[id] || [];
+      if (!arr.includes(h)) seenBlocks[id] = [...arr, h].slice(-20);
+    };
+    for (const r of records) if (r.origin === "oracle" || r.source === "mirror") remember(r.id, r.signed);
+    for (const a of plan.actions) if (a.node && (a.type === "add" || a.type === "update" || a.type === "restore")) remember(a.id, a.node.signed);
+    const ahead = { ...base, ...plan.nextState, seenBlocks, applying: { at: stamp }, ok: base.ok };
+    await writeJSONAtomic(statePath, ahead);
+
     const seedIdsForShadow = new Set(seed.map((n) => n && n.id).filter(Boolean));
     for (const a of plan.actions) {
       try {
@@ -532,6 +686,8 @@ export async function mirrorSync({
             payload: n.payload, signed: n.signed, origin: "oracle", source: "mirror", created_at: stamp, updated_at: stamp });
         } else if (a.type === "update" || a.type === "restore") {
           const n = a.node, meta = cleanMeta(n);
+          // An unverified new paynym is not published; keep the stored one.
+          if (nymKey(n.paynym) && nymKey(n.paynym) !== nymKey(rec.paynym) && !verifiedNyms.has(n.id) && !(await nymOkForExisting(n, rec, nymCodes, verifiedNyms))) meta.paynym = rec.paynym ?? null;
           const next = { ...rec, ...meta, network: n.network, payload: n.payload, signed: n.signed, origin: "oracle", status: "approved", updated_at: stamp };
           // paymentCodes are never changed from upstream data
           delete next.mirror;
@@ -541,6 +697,8 @@ export async function mirrorSync({
             mirror: { ...(rec.mirror || {}), review: { at: stamp, reason: a.why } } });
         } else if (a.type === "adopt") {
           await store.putSubmission({ ...rec, origin: "oracle" });
+        } else if (a.type === "unshadow") {
+          if (rec?.mirror?.shadow) await store.deleteSubmission(a.id);
         } else if (a.type === "hide" && a.shadow) {
           const sd = (plan.shadowSeeds || []).find((x) => x.id === a.id) || {};
           const baseRec = rec || { id: sd.id, network: sd.network, name: sd.name || sd.id, paymentCodes: [sd.paymentCode],
@@ -549,24 +707,40 @@ export async function mirrorSync({
           await store.putSubmission({ ...baseRec, origin: "local", status: "rejected", updated_at: stamp,
             mirror: { hidden_at: stamp, shadow: true, reason: "seed anchor replaced by " + cfg.label } });
         } else if (a.type === "hide") {
+          if (rec.origin === "local" && !seedIdsForShadow.has(a.id)) throw new Error("refusing to hide a local listing");
           const shadow = seedIdsForShadow.has(a.id) ? { shadow: true } : {};
           await store.putSubmission({ ...rec, origin: "oracle", status: "rejected", updated_at: stamp, mirror: { hidden_at: stamp, ...shadow, reason: "no longer listed by " + cfg.label } });
         } else if (a.type === "delete") {
+          if (rec?.origin === "local") throw new Error("refusing to delete a local listing");
           await store.deleteSubmission(a.id);
         }
       } catch (e) { counts.errors = (counts.errors || 0) + 1; log("  ! " + a.type + " " + a.id + " failed: " + e.message); }
     }
     const ok = !counts.errors;
-    await writeStatus({ ...base, ...plan.nextState, ok, error: ok ? null : counts.errors + " change(s) failed",
+    const done = { ...ahead, ok, error: ok ? null : counts.errors + " change(s) failed; the store may be partly updated",
       last_success: ok ? stamp : base.last_success, source_generated_at: ok ? new Date(gen).toISOString() : base.source_generated_at,
-      counts, mirrored: plan.mirrored, sticky_abort: null });
-    log("mirror: done - " + JSON.stringify(counts));
-    return { ok, dryRun, plan, counts };
+      counts, mirrored: plan.mirrored,
+      sticky_abort: ok ? null : { at: stamp, reason: counts.errors + " change(s) failed while applying" } };
+    delete done.applying;
+    await writeStatus(done);
+    log("mirror: " + (ok ? "done" : "partly applied, stopped") + " - " + JSON.stringify(counts));
+    return { ok, dryRun, plan, counts, error: done.error || undefined };
   } catch (e) {
     return await fail(e.message);
   } finally {
-    if (release) await release();
+    if (release) { locked = false; await release(); }
   }
+}
+
+/** Paynym check for an existing listing's new label: resolve it and require the signer's address among its codes. */
+async function nymOkForExisting(n, rec, nymCodes, verifiedNyms) {
+  if (!nymCodes) return false;
+  const vr = verifyListing(n);
+  if (!vr.ok) return false;
+  const codes = await Promise.resolve(nymCodes(n.paynym)).catch(() => []);
+  const list = (Array.isArray(codes) ? codes : []).map((c) => (typeof c === "string" ? c : c && c.code)).filter(Boolean);
+  return list.some((c) => c === vr.signerCode || c === n.paymentCode || (vr.address && notifyAddrs(c).includes(vr.address))
+    || (rec.paymentCodes || []).includes(c));
 }
 
 /** Read server/data/mirror.json (or MIRROR_CONFIG). Returns null when mirroring is not configured. Throws on permission or JSON errors. */
@@ -579,8 +753,19 @@ export async function loadConfigFile(file = process.env.MIRROR_CONFIG || path.jo
 
 export async function readState(serverDir = SERVER_DIR()) { return (await readJSONStrict(path.join(serverDir, STATE_FILE), {})) || {}; }
 export async function clearAbort(serverDir = SERVER_DIR(), dataDir = DATA_DIR()) {
-  const st = await readState(serverDir);
+  const release = await acquireLock(serverDir);
+  try { return await clearAbortLocked(serverDir, dataDir); } finally { await release(); }
+}
+async function clearAbortLocked(serverDir, dataDir) {
+  let st;
+  try { st = await readState(serverDir); }
+  catch (e) {
+    // The corrupt file is kept aside for inspection; a fresh state starts with no abort.
+    await rename(path.join(serverDir, STATE_FILE), path.join(serverDir, STATE_FILE + ".corrupt-" + Date.now()));
+    st = {};
+  }
   delete st.sticky_abort;
+  delete st.applying;
   await writeJSONAtomic(path.join(serverDir, STATE_FILE), st);
   await writeJSONAtomic(path.join(dataDir, STATUS_FILE), publicStatus({ ...st, ok: true }), 0o644);
 }

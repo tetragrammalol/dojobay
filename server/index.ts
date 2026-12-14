@@ -1140,7 +1140,7 @@ async function scheduleMirror() {
       // Loud: an unreadable or malformed config must not silently disable mirroring.
       console.error("[mirror] config unreadable: " + (e as Error).message + "; mirroring is NOT running");
       const dataDir = process.env.PUBLIC_DATA_DIR || path.join(ROOT, "data");
-      await writeFile(path.join(dataDir, m.STATUS_FILE), JSON.stringify({ ok: false, last_success: null, label: "the oracle" }) + "\n").catch(() => {});
+      await writeFile(path.join(dataDir, m.STATUS_FILE), JSON.stringify({ ok: false, last_success: null, label: "the oracle" }) + "\n").catch((e: Error) => console.error("[mirror] could not write status: " + e.message));
       return;
     }
     if (!config) return;
