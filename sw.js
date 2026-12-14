@@ -6,7 +6,7 @@
 //     network-first so a connected client always sees the latest snapshot,
 //     falling back to cache when offline.
 // Bump CACHE when you ship new assets to retire the old cache.
-const CACHE = "dojobay-v2";
+const CACHE = "dojobay-v3";
 
 const SHELL = [
   "./",

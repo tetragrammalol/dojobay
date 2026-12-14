@@ -188,8 +188,8 @@
   .rel-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
   .rel-head .pct{font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:700}
   .rel-head .pct .n{color:var(--faint);font-weight:400}
-  .rel-bars{display:flex;gap:2px;align-items:stretch;height:26px}
-  .rel-bars .b{flex:1;min-width:2px;border-radius:1px;background:var(--down-dim)}
+  .rel-bars{display:flex;gap:1px;align-items:stretch;height:26px;overflow:hidden}
+  .rel-bars .b{flex:1 1 0;min-width:0;border-radius:1px;background:var(--down-dim)}
   .rel-bars .b.up{background:var(--up)}
   .rel-bars .b.down{background:var(--down)}
   .rel-axis{display:flex;justify-content:space-between;margin-top:5px;font-family:'JetBrains Mono',monospace;font-size:10px;color:var(--faint)}
