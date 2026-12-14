@@ -34,7 +34,7 @@ import {
 } from "./domains.ts";
 import { resolvePayNym } from "./paynym.mjs";
 import { rebuild } from "./build-public.ts";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -499,6 +499,9 @@ route("POST", /^\/api\/dojo$/, async (req, res) => {
     last_probe: check,
     created_at: existing ? existing.created_at : now,
     updated_at: now,
+    // Provenance for the mirror sync: a submission made here is ours unless it
+    // already carries a marker (a mirrored record edited by its owner keeps it).
+    origin: existing?.origin || "local",
   };
   await store.putSubmission(rec);
   json(res, 200, { ok: true, submission: rec, note: "Submitted for review. It will appear once a maintainer approves it." });
@@ -1128,26 +1131,42 @@ if (process.env.DOMAIN_SWEEP !== "0") {
 // attempt recorded in data/mirror-status.json, with jitter, so a restart does
 // not trigger an extra poll of the upstream.
 async function scheduleMirror() {
+  let delay = 3600000;
   try {
     const m = await import("../scripts/mirror-sync.mjs");
-    const config = await m.loadConfigFile();
+    let config: any = null;
+    try { config = await m.loadConfigFile(); }
+    catch (e) {
+      // Loud: an unreadable or malformed config must not silently disable mirroring.
+      console.error("[mirror] config unreadable: " + (e as Error).message + "; mirroring is NOT running");
+      const dataDir = process.env.PUBLIC_DATA_DIR || path.join(ROOT, "data");
+      await writeFile(path.join(dataDir, m.STATUS_FILE), JSON.stringify({ ok: false, last_success: null, label: "the oracle" }) + "\n").catch(() => {});
+      return;
+    }
     if (!config) return;
-    const dataDir = process.env.PUBLIC_DATA_DIR || path.join(ROOT, "data");
-    const status = JSON.parse(await readFile(path.join(dataDir, m.STATUS_FILE), "utf8").catch(() => "{}"));
-    const delay = m.nextRunDelayMs(config, status);
+    const state = await m.readState().catch((e: Error) => { console.error("[mirror] state unreadable: " + e.message); return {} as any; });
+    delay = m.nextRunDelayMs(config, state);
+    if (state.sticky_abort) console.error("[mirror] stopped by a sticky abort (" + state.sticky_abort.reason + "); review, then run scripts/mirror-sync.mjs --clear-abort");
+    const lastOk = state.last_success ? Date.parse(state.last_success) : 0;
+    const cfg = m.parseConfig(config);
+    if (lastOk && Date.now() - lastOk > 2 * cfg.intervalHours * 3600000) console.error("[mirror] WARNING: last successful sync is older than two intervals");
     console.log("[mirror] next sync in " + Math.round(delay / 60000) + " minutes");
     const t = setTimeout(async () => {
       try {
         const r = await m.mirrorSync({ config, log: (l: string) => console.log("[mirror] " + l) });
         const c = r.counts || {};
-        if (r.ok && (c.add || c.update || c.restore || c.hide || c.delete)) await tryRebuild();
+        if (r.ok && (c.add || c.update || c.restore || c.hide || c.delete || c.review)) await tryRebuild();
       } catch (e) { console.error("[mirror] run failed:", (e as Error).message); }
-      scheduleMirror().catch(() => {});
+      scheduleMirror().catch((e) => console.error("[mirror] reschedule failed:", (e as Error).message));
     }, delay);
     t.unref?.();
-  } catch (e) { console.error("[mirror] not scheduled:", (e as Error).message); }
+  } catch (e) {
+    console.error("[mirror] not scheduled:", (e as Error).message, "; retrying in an hour");
+    const t = setTimeout(() => scheduleMirror().catch(() => {}), delay);
+    t.unref?.();
+  }
 }
-if (process.env.MIRROR_SYNC !== "0") scheduleMirror().catch(() => {});
+if (process.env.MIRROR_SYNC !== "0") scheduleMirror().catch((e) => console.error("[mirror] not scheduled:", (e as Error).message));
 
 // ---- server ----------------------------------------------------------------
 const server = http.createServer(async (req, res) => {

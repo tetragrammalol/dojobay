@@ -6,6 +6,8 @@ After=tor.service network-online.target
 Wants=tor.service
 
 [Service]
+# Files written by the service (store, mirror state) are owner-only.
+UMask=0077
 Type=oneshot
 User=dojobay
 Group=dojobay

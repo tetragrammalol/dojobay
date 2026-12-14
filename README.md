@@ -498,26 +498,43 @@ Copy \`deploy/mirror.json.example\` to \`server/data/mirror.json\` and fill in t
 upstream's address and its operator's payment code. Read the code yourself from
 the upstream's \`data/operator.json\` over Tor, fetch it again at least once more
 and check that both fetches agree, then pin it: it is the one value the whole
-mirror rests on. The backend then polls the upstream over Tor about
+mirror rests on. The pin is trust-on-first-use: matching fetches show
+the value is consistent, not that it is the right key, and its purpose is to
+detect a later change of key. The upstream's \`dojos.json\` is not signed, so
+each listing is checked on its own (below). The backend then polls the upstream over Tor about
 once a day, at a random time, and reconciles it with the store:
 
 - Every record carries an \`origin\`: \`oracle\` (mirrored exactly) or \`local\`.
   Records without a marker are local, except those imported from the upstream
-  with \`bootstrap-import\` or adopted in the config (\`adoptLegacy\`, \`adoptIds\`).
+  with \`bootstrap-import\`. Adoption of older unmarked records is a one-time
+  \`--adopt\` run (\`adoptLegacy\`, \`adoptIds\`), matched only against upstream
+  listings that verify, by exact id or verified signer code. Scheduled runs
+  never infer ownership. Submissions made on this instance are stamped local.
   Local records are never changed or removed. The seed anchor follows the
   upstream too: unless its id is in \`localIds\`, a seed node the upstream does
   not list under its own id is covered by a hidden store record with the same
   id, which is never deleted, so the anchor leaves the page and stays off it.
   \`data/seed.json\` itself is never rewritten.
 - Nothing is read from the upstream until its \`operator.json\` verifies for its
-  onion and names the pinned payment code, and a listing whose signed pairing
-  block does not verify is never applied.
+  onion and names the pinned payment code. A listing is applied only if its
+  signed pairing block verifies and was signed by the listing's own payment
+  code (a BIP47 line, when present, must equal that code). A pairing update is
+  applied only if that code is already an owner of the stored record. Owner
+  codes are never added or merged from the upstream; a changed owner sends the
+  listing to moderation (pending). A \`dojos.json\` older than the last one
+  applied, older than 7 days or dated in the future is refused.
 - New listings are added, changed ones updated (payload, signature and details;
   probe results stay your own). A listing the upstream drops is hidden at once
   and deleted after \`graceDays\` (14), and restored if it comes back. A run that
   would hide more than \`maxRemovePct\` of the mirrored listings is refused.
+  Adds, pairing changes, hides and deletes are also capped per run and
+  cumulatively over the grace window. Going over a cap aborts the run and sets
+  a sticky abort that stays until someone runs \`--clear-abort\` after review.
+  A hidden listing is deleted only after two consecutive runs past the grace.
 - \`data/mirror-status.json\` records the last attempt and success, and the page
-  shows "Mirrors the oracle as of …" (and says when the last sync failed).
+  shows "Mirrors the oracle as of …" (and says when the last sync failed). It
+  carries only \`ok\`, \`last_success\` and \`label\`; details are in the private
+  \`server/data/mirror-state.json\` and the journal.
 - If the upstream cannot be reached, or its binding does not verify, nothing in
   the store changes and the instance keeps serving its current list, which its
   own probe job goes on checking.

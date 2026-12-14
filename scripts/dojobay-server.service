@@ -8,9 +8,12 @@ After=tor.service network-online.target
 Wants=tor.service
 
 [Service]
+# Files written by the service (store, mirror state) are owner-only.
+UMask=0077
 Type=simple
-User=deploy
-Group=deploy
+# Must match the owner of server/data (store, mirror.json). The updater unit uses dojobay.
+User=dojobay
+Group=dojobay
 WorkingDirectory=/var/www/dojobay/server
 # BASE_URL MUST be the site's public origin (its .onion), used for the Auth47
 # callback and resource. Set it to your hidden-service address.

@@ -1,7 +1,7 @@
 // Tiny JSON-file store for the backend. Single-writer (one server process),
 // atomic writes, no external database. Holds submissions, live sessions and
 // outstanding Auth47 nonces.
-import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
+import { readFile, writeFile, rename, mkdir, open } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -74,10 +74,27 @@ async function load(): Promise<StoreShape> {
 // a single writer by design, but the backend and a maintenance script can both
 // be pointed at it, and that is precisely when a shared temporary name bites.
 let tmpSeq = 0;
+// Owner-only: the store holds session tokens, nonces and the apikeys of
+// rejected or hidden listings.
+export const STORE_FILE_MODE = 0o600;
+
+/** fsync a directory so a rename inside it survives a crash. */
+export async function fsyncDir(dir: string) {
+  const h = await open(dir, "r");
+  try { await h.sync(); } finally { await h.close(); }
+}
+
+/** Write a file durably: temp file written and fsynced, renamed, directory fsynced. */
+export async function writeFileDurable(file: string, data: string, mode = STORE_FILE_MODE) {
+  const tmp = `${file}.${process.pid}.${(tmpSeq = (tmpSeq + 1) % 1e6)}.tmp`;
+  const h = await open(tmp, "w", mode);
+  try { await h.writeFile(data); await h.sync(); } finally { await h.close(); }
+  await rename(tmp, file);
+  await fsyncDir(path.dirname(file));
+}
+
 async function persist() {
-  const tmp = `${FILE}.${process.pid}.${(tmpSeq = (tmpSeq + 1) % 1e6)}.tmp`;
-  await writeFile(tmp, JSON.stringify(cache, null, 2) + "\n");
-  await rename(tmp, FILE);
+  await writeFileDurable(FILE, JSON.stringify(cache, null, 2) + "\n");
 }
 
 export const store = {

@@ -262,12 +262,24 @@ export async function rebuild(): Promise<{ nodes: number; approved: number; msg:
   // status: an approved one is published in the seed's place (below), and one
   // that is not approved (for example the hidden shadow the mirror sync writes
   // for a seed anchor the upstream does not list) keeps the seed unpublished.
-  const storedIds = new Set((await store.listSubmissions()).map((s) => s.id));
+  // Only the mirror's hidden shadow record (or a record this instance owns
+  // itself, origin local) may stand in front of the seed. Any other record that
+  // happens to carry a seed id, for example one written by an older sync from
+  // upstream data, is ignored, so upstream data cannot replace the anchor.
+  const allStored = await store.listSubmissions();
+  const storedIds = new Set(allStored.filter((s) => s.mirror?.shadow || s.origin === "local").map((s) => s.id));
   for (const n of seedNodes) {
     if (storedIds.has(n.id)) continue;
     byId.set(n.id, toPublicNode(n as unknown as StoreRecord, n.paymentCode || null));
   }
-  for (const n of approved) byId.set(n.id, n);
+  const seedIdSet = new Set(seedNodes.map((n) => n.id));
+  for (const s of approvedSubs) {
+    if (seedIdSet.has(s.id) && !(s.mirror?.shadow || s.origin === "local")) {
+      console.error(`[rebuild] ignoring approved record ${s.id}: it carries the seed anchor's id but is neither the mirror shadow nor a local record.`);
+      continue;
+    }
+    byId.set(s.id, toPublicNode(s, displayPaymentCode(s, codesDoc.mapping)));
+  }
   const nodes = [...byId.values()];
 
   // Per-id pairing version, the bootstrap fallback used until a live version is

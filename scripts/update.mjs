@@ -135,7 +135,9 @@ class SocksError extends Error {
 // -----------------------------------------------------------------------------
 export function socks5Connect(proxyHost, proxyPort, host, port, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const socket = net.connect(proxyPort, proxyHost);
+    // A proxy "host" that starts with "/" is a unix socket path (Tor's
+    // SocksPort unix:/path), which only the tor user and its group can reach.
+    const socket = typeof proxyHost === "string" && proxyHost.startsWith("/") ? net.connect(proxyHost) : net.connect(proxyPort, proxyHost);
     let stage = "greet";
     let buf = Buffer.alloc(0);
     let settled = false;
@@ -230,7 +232,7 @@ export const MAX_STATUS_LINE_BYTES = 64 * 1024;
 // (Connection: close means the server ends the body by closing). Resolves with
 // { status, body } or rejects on connect failure, read timeout, or a reply that
 // runs past maxBytes.
-export function httpOverTor(cfg, host, port, rawRequest, timeoutMs, maxBytes = MAX_RESPONSE_BYTES) {
+export function httpOverTor(cfg, host, port, rawRequest, timeoutMs, maxBytes = MAX_RESPONSE_BYTES, { utf8 = false } = {}) {
   return new Promise(async (resolve, reject) => {
     let socket;
     try {
@@ -256,11 +258,19 @@ export function httpOverTor(cfg, host, port, rawRequest, timeoutMs, maxBytes = M
       const s = buf.toString("latin1");
       const m = s.match(/^HTTP\/1\.[01] (\d{3})/);
       const i = s.indexOf("\r\n\r\n");
+      const bodyBuf = i >= 0 ? buf.subarray(i + 4) : Buffer.alloc(0);
+      let body = i >= 0 ? s.slice(i + 4) : "";
+      if (utf8 && i >= 0) {
+        // JSON documents are UTF-8. latin1 turns "Senor" with an enye into
+        // mojibake, and a signed block with non-ASCII text then fails to verify.
+        try { body = new TextDecoder("utf-8", { fatal: true }).decode(bodyBuf); }
+        catch { return done(reject, new Error("response body is not valid UTF-8")); }
+      }
       done(resolve, {
         status: m ? +m[1] : 0,
-        body: i >= 0 ? s.slice(i + 4) : "",
+        body,
         rawHead: i >= 0 ? s.slice(0, i + 2) : s,          // headers incl. trailing CRLF
-        bodyBuf: i >= 0 ? buf.subarray(i + 4) : Buffer.alloc(0),   // exact bytes for binary payloads
+        bodyBuf,                                          // exact bytes for binary payloads
       });
     });
     socket.write(rawRequest);
