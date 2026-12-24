@@ -2,7 +2,7 @@ name: Mirror to GitLab
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
     tags: ["**"]
   schedule:
     - cron: "17 4 * * *"
@@ -17,12 +17,17 @@ concurrency:
 
 jobs:
   mirror:
-    runs-on: ubuntu-latest
+    # Only run manual dispatches from the default branch, so a workflow_dispatch
+    # started from an unreviewed branch cannot use GITLAB_MIRROR_TOKEN.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Check out full history
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Push all branches and tags to GitLab
         env:
@@ -35,17 +40,22 @@ jobs:
             exit 1
           fi
           # Collect every branch and tag from GitHub under refs/mirror (never refs/pull/*).
-          git fetch --no-tags origin '+refs/heads/*:refs/mirror/heads/*' '+refs/tags/*:refs/mirror/tags/*'
-          # Supply credentials through GIT_ASKPASS so the token never appears in a URL or process list.
-          askpass="$(mktemp)"
-          trap 'rm -f "$askpass"' EXIT
+          # The repository is public, so this fetch needs no credentials.
+          git -c credential.helper= fetch --no-tags origin '+refs/heads/*:refs/mirror/heads/*' '+refs/tags/*:refs/mirror/tags/*'
+          # Supply the GitLab token through GIT_ASKPASS so it never appears in a URL or process list.
+          gl_askpass="$(mktemp)"
+          trap 'rm -f "$gl_askpass"' EXIT
           printf '%s\n' \
             '#!/bin/sh' \
             'case "$1" in' \
             '  Username*) printf "%s\n" "oauth2" ;;' \
-            '  *) printf "%s\n" "$GITLAB_MIRROR_TOKEN" ;;' \
-            'esac' > "$askpass"
-          chmod 700 "$askpass"
-          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
-            git -c credential.helper= push --prune "https://${GITLAB_REPO}.git" \
+            '  Password*) printf "%s\n" "$GITLAB_MIRROR_TOKEN" ;;' \
+            '  *) exit 1 ;;' \
+            'esac' > "$gl_askpass"
+          chmod 700 "$gl_askpass"
+          # --prune also deletes branches and tags on GitLab that no longer exist on GitHub,
+          # so GitLab stays an exact read-only mirror of GitHub.
+          # http.followRedirects=false keeps git from forwarding credentials across HTTP redirects.
+          GIT_ASKPASS="$gl_askpass" GIT_TERMINAL_PROMPT=0 \
+            git -c credential.helper= -c http.followRedirects=false push --prune "https://${GITLAB_REPO}.git" \
               '+refs/mirror/heads/*:refs/heads/*' '+refs/mirror/tags/*:refs/tags/*'
