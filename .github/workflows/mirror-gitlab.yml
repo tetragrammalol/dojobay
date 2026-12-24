@@ -1,0 +1,52 @@
+name: Mirror to GitLab
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["**"]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitlab
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push all branches and tags to GitLab
+        env:
+          GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
+          GITLAB_REPO: gitlab.com/tetragrammalol/dojobay
+        run: |
+          set -euo pipefail
+          if [ -z "${GITLAB_MIRROR_TOKEN}" ]; then
+            echo "GITLAB_MIRROR_TOKEN is not set" >&2
+            exit 1
+          fi
+          # Collect every branch and tag from GitHub under refs/mirror (never refs/pull/*).
+          git fetch --no-tags origin '+refs/heads/*:refs/mirror/heads/*' '+refs/tags/*:refs/mirror/tags/*'
+          # Supply credentials through GIT_ASKPASS so the token never appears in a URL or process list.
+          askpass="$(mktemp)"
+          trap 'rm -f "$askpass"' EXIT
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'case "$1" in' \
+            '  Username*) printf "%s\n" "oauth2" ;;' \
+            '  *) printf "%s\n" "$GITLAB_MIRROR_TOKEN" ;;' \
+            'esac' > "$askpass"
+          chmod 700 "$askpass"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git -c credential.helper= push --prune "https://${GITLAB_REPO}.git" \
+              '+refs/mirror/heads/*:refs/heads/*' '+refs/mirror/tags/*:refs/tags/*'
